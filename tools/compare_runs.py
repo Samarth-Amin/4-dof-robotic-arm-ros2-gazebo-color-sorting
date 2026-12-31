@@ -478,35 +478,41 @@ def main() -> int:
     plt.close()
 
     # ------------------------------------------------------------------
-    # Plot 3: media/v020_joint_and_conveyor.png (last v0.2.0 run telemetry)
+    # Plot 3: media/v020_joint_and_conveyor.png (Pre-Fix vs. v0.2.0 error overlay)
     # ------------------------------------------------------------------
-    rep = v020_runs[-1]
-    mt = rep["motion"]
-    t_mt = np.array([float(r["sim_time_s"]) for r in mt], dtype=float)
-    t_rel = t_mt - t_mt[0]
-    fig, axes = plt.subplots(2, 2, figsize=(13.5, 7.4), dpi=200)
+    rep_b = baseline_runs[-1]
+    rep_v = v020_runs[-1]
+    mt_b = rep_b["motion"]
+    mt_v = rep_v["motion"]
+    t_b = np.array([float(r["sim_time_s"]) for r in mt_b], dtype=float)
+    t_b = t_b - t_b[0]
+    t_v = np.array([float(r["sim_time_s"]) for r in mt_v], dtype=float)
+    t_v = t_v - t_v[0]
+    fig, axes = plt.subplots(2, 2, figsize=(13.5, 7.5), dpi=200)
     for j_name, title_str, ax, col in [
-        ("joint_1", "Waist Turret Yaw $q_1$ (rad)", axes[0, 0], "#2a78d6"),
-        ("joint_2", "Shoulder Pitch $q_2$ (rad)", axes[0, 1], "#e34948"),
-        ("joint_3", "Wrist Pitch $q_3$ (rad) [Retuned PD]", axes[1, 0], "#1baf7a"),
-        ("finger_left_joint", "Left Finger Prismatic $q_{f,L}$ (mm)", axes[1, 1], "#6250d6"),
+        ("joint_1", "Waist Yaw $q_1$ Tracking Error (rad)", axes[0, 0], "#2a78d6"),
+        ("joint_2", "Shoulder Pitch $q_2$ Tracking Error (rad)", axes[0, 1], "#e34948"),
+        ("joint_3", "Wrist Pitch $q_3$ Tracking Error (rad)", axes[1, 0], "#1baf7a"),
+        ("finger_left_joint", "Left Finger $q_{f,L}$ Tracking Error (mm)", axes[1, 1], "#6250d6"),
     ]:
         scale = 1000.0 if "finger" in j_name else 1.0
         unit = "mm" if "finger" in j_name else "rad"
-        cmd_v = np.array([float(r[f"cmd_{j_name}"]) for r in mt], dtype=float) * scale
-        act_v = np.array([float(r[f"actual_{j_name}"]) for r in mt], dtype=float) * scale
-        err_rms = float(np.sqrt(np.mean((cmd_v - act_v) ** 2)))
-        ax.plot(t_rel, cmd_v, "k--", lw=1.1, alpha=0.85, label="Commanded")
-        ax.plot(t_rel, act_v, color=col, lw=1.4, alpha=0.9, label=f"Measured (RMS err = {err_rms:.3f} {unit})")
+        eb = np.array([float(r[f"error_{j_name}"]) for r in mt_b], dtype=float) * scale
+        ev = np.array([float(r[f"error_{j_name}"]) for r in mt_v], dtype=float) * scale
+        rb = float(np.sqrt(np.mean(eb**2)))
+        rv = float(np.sqrt(np.mean(ev**2)))
+        ax.plot(t_b, eb, color="#7f8c8d", lw=0.95, alpha=0.72, label=f"Pre-Fix ({rep_b['name']}, RMS={rb:.3f} {unit})")
+        ax.plot(t_v, ev, color=col, lw=1.15, alpha=0.95, label=f"v0.2.0 ({rep_v['name']}, RMS={rv:.3f} {unit})")
+        ax.axhline(0.0, color="black", lw=0.7, ls=":")
+        lo = float(min(eb.min(), ev.min()))
+        hi = float(max(eb.max(), ev.max()))
+        span = max(hi - lo, 1e-3)
+        ax.set_ylim(lo - 0.10 * span, hi + 0.28 * span)
         ax.set_title(title_str)
         ax.set_xlabel("Elapsed Sim Time (s)")
-        ax.set_ylabel(f"Position ({unit})")
-        lo = float(min(cmd_v.min(), act_v.min()))
-        hi = float(max(cmd_v.max(), act_v.max()))
-        span = max(hi - lo, 1e-3)
-        ax.set_ylim(lo - 0.08 * span, hi + 0.24 * span)
-        ax.legend(loc="upper right", fontsize=8.5)
-    plt.suptitle(f"v0.2.0 Retuned PD Joint Tracking Telemetry ({rep['name']})", fontsize=13, fontweight="bold", y=0.98)
+        ax.set_ylabel(f"Tracking Error ({unit})")
+        ax.legend(loc="upper right", fontsize=8.0)
+    plt.suptitle("Pre-Fix PD vs. v0.2.0 Retuned PD Tracking Error Overlay", fontsize=13.2, fontweight="bold", y=0.98)
     plt.tight_layout(rect=[0, 0, 1, 0.955])
     plt.savefig(media_dir / "v020_joint_and_conveyor.png")
     plt.close()

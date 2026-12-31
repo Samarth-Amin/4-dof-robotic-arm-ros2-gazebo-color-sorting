@@ -96,7 +96,7 @@ python3 -W error::DeprecationWarning src/jork_arm_description/scripts/check_proj
 python3 -m pytest -v tests/test_sorting_core.py
 python3 src/jork_arm_description/scripts/vision_sorting_cell.py --self-test
 python3 src/jork_arm_description/scripts/pick_and_place_demo.py --self-test
-python3 tools/analyze_audit.py       # Regenerate the 4 pre-fix baseline audit plots (no pandas required)
+python3 tools/analyze_audit.py       # Regenerate the 4 v0.2.0 audit plots (add --baseline for pre-fix runs)
 python3 tools/compare_runs.py        # Compare pre-fix baseline vs. v0.2.0 5-run benchmark & regenerate 3 comparison plots
 python3 sync_docs_and_plots.py       # Regenerate workspace, quintic trajectory, and torque plots
 ```
@@ -143,20 +143,20 @@ During live Gazebo Harmonic (`dt = 0.002 s`) testing, the baseline `joint_3` gai
 | **`joint_4`** | `45`, `6.0` | `60`, `0.6`, `±25 N·m` | `0.0000 rad` steady error |
 | **`finger_left/right`** | `240`, `12.0` | `240`, `12.0`, `±70 N` | Smoothly clears puck rim by `~4.6 mm` |
 
-![Commanded vs. Measured Joint Tracking Telemetry (v0.2.0 Run 5, Retuned PD)](media/v020_joint_and_conveyor.png)
+![Commanded vs. Measured Joint Tracking Telemetry (v0.2.0 Run 5, Retuned PD)](media/audit_joint_tracking.png)
 
-![Commanded vs. Measured Joint Tracking Telemetry (Pre-Fix 2-Run Baseline)](media/audit_joint_tracking.png)
+![Pre-Fix PD vs. v0.2.0 Retuned PD Tracking Error Overlay](media/v020_joint_and_conveyor.png)
 
-### Measured Joint Tracking Error Summary (Pre-Fix 2-Run Baseline)
+### Measured Joint Tracking Error Summary (v0.2.0 5-Run Mean vs. Pre-Fix Baseline)
 
-| Joint Name | Run 1 RMS Error | Run 1 Max Abs Error | Run 2 RMS Error | Run 2 Max Abs Error | Primary Source of Peak Lag |
+| Joint Name | Pre-Fix RMS (2-Run Mean) | Pre-Fix Worst Max Abs | v0.2.0 RMS (5-Run Mean) | v0.2.0 Worst Max Abs | RMS Reduction |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`joint_1` (Waist Yaw)** | $0.473\text{ rad}$ | $2.062\text{ rad}$ | $0.473\text{ rad}$ | $1.986\text{ rad}$ | Large-angle slews ($\pm 1.83\text{ rad}$) between conveyor and buckets |
-| **`joint_2` (Shoulder Pitch)** | $0.210\text{ rad}$ | $0.574\text{ rad}$ | $0.222\text{ rad}$ | $0.635\text{ rad}$ | Step transition at start of tracked approach descent |
-| **`joint_3` (Wrist Pitch)** | $0.220\text{ rad}$ | $0.583\text{ rad}$ | $0.233\text{ rad}$ | $0.617\text{ rad}$ | Coupled $q_3 = -q_2$ horizontal-leveling tracking |
-| **`joint_4` (Wrist Roll)** | $0.026\text{ rad}$ | $0.163\text{ rad}$ | $0.013\text{ rad}$ | $0.102\text{ rad}$ | Minor dynamic coupling during rapid turret slews |
-| **`finger_left_joint`** | $7.10\text{ mm}$ | $23.61\text{ mm}$ | $8.79\text{ mm}$ | $26.09\text{ mm}$ | Step command from $+18\text{ mm}$ open to $-12\text{ mm}$ closed |
-| **`finger_right_joint`** | $6.70\text{ mm}$ | $24.96\text{ mm}$ | $8.20\text{ mm}$ | $26.94\text{ mm}$ | Step command from $+18\text{ mm}$ open to $-12\text{ mm}$ closed |
+| **`joint_1` (Waist Yaw)** | $0.473\text{ rad}$ | $2.062\text{ rad}$ | **`0.020 rad`** | **`0.057 rad`** | **`-95.8%`** |
+| **`joint_2` (Shoulder Pitch)** | $0.216\text{ rad}$ | $0.635\text{ rad}$ | **`0.013 rad`** | **`0.074 rad`** | **`-93.9%`** |
+| **`joint_3` (Wrist Pitch)** | $0.227\text{ rad}$ | $0.617\text{ rad}$ | **`0.016 rad`** | **`0.073 rad`** | **`-93.1%`** |
+| **`joint_4` (Wrist Roll)** | $0.020\text{ rad}$ | $0.163\text{ rad}$ | **`0.003 rad`** | **`0.013 rad`** | **`-85.2%`** |
+| **`finger_left_joint`** | $7.94\text{ mm}$ | $26.09\text{ mm}$ | **`4.89 mm`** | **`15.96 mm`** | **`-38.5%`** |
+| **`finger_right_joint`** | $7.44\text{ mm}$ | $26.94\text{ mm}$ | **`4.36 mm`** | **`15.20 mm`** | **`-41.4%`** |
 
 ---
 
@@ -178,13 +178,13 @@ $$\tau_{\mathrm{design}} = FS \left(\tau_{\mathrm{static}} + J_{\mathrm{eff}}\al
 
 The 15 carrier pucks circulate around the $2.8796\text{ m}$ stadium loop under an acceleration-limited speed profile (`max_slew_rate = 0.08 m/s²`), transitioning smoothly between $42\text{ mm/s}$ (cruise), $6\text{ mm/s}$ (co-moving grasp window), $16\text{ mm/s}$ (bucket transport), and $55\text{ mm/s}$ (end-of-run circulation).
 
-![Conveyor Speed Synchronization & Loop Progression (Pre-Fix 2-Run Baseline)](media/audit_conveyor_kinematics.png)
+![Conveyor Speed Synchronization & 5-Run Loop Progression (v0.2.0 Live Gazebo Runs)](media/audit_conveyor_kinematics.png)
 
 ---
 
 ## 7. Vision Classification, `DetachableJoint` Startup Fix & Grasp Verification
 
-![Finger Position Check & Vision Coverage (Pre-Fix 2-Run Baseline)](media/audit_vision_and_grasp.png)
+![Finger Position Check (50 Grasps) & Camera Coverage (v0.2.0 vs. Pre-Fix Baseline)](media/audit_vision_and_grasp.png)
 
 ### Key Fixes Applied in `v0.2.0`
 1. **`DetachableJoint` Spawn-Attached Fix:** In Gazebo Harmonic 8.16.0, `DetachableJoint` plugins always start **attached** at spawn (no `start_detached` SDF tag exists), which welded all 15 blocks to `gripper_base` and pinned `puck_3` so `puck_4` ran into it. Added `<output_topic>/jork_arm/grasp/part_{01..15}/state</output_topic>`, bridged all 15 `String` state topics and all 30 `attach`/`detach` `Empty` topics in `gazebo.launch.py`, added an `OnProcessExit` `startup_detach` handler after `spawn` (also covering `run_sorter:=false`), and guarded `vision_sorting_cell.py` to confirm `15/15` detached before enabling the belt or leaving `q = 0`.
@@ -253,9 +253,9 @@ All raw audit directories (`20261101T095100Z`, `20261101T095721Z`, and `20261231
 | **8** | **Retract & Return to Side-Ready Posture** | `1.61 s` | `2.52 s` | `+0.91 s` |
 | **Total** | **Complete Target Manipulation Cycle** | **`11.54 s`** | **`9.25 s`** | **`-2.28 s (-19.8%)`** |
 
-![Measured 15-Block Cycle Time & Phase Breakdown (Pre-Fix Baseline)](media/audit_cycle_breakdown.png)
+![v0.2.0 5-Run Per-Workpiece Cycle Time & 8-Stage Phase Breakdown](media/audit_cycle_breakdown.png)
 
-*(Note: Pre-fix Runs 1 and 2 (`20261101T095100Z`, `20261101T095721Z`) remain archived unchanged under `data/audits/` with their original `tools/analyze_audit.py` charts.)*
+*(Note: Pre-fix Runs 1 and 2 (`20261101T095100Z`, `20261101T095721Z`) remain archived unchanged under `data/audits/` and can be replotted anytime via `python3 tools/analyze_audit.py --baseline`.)*
 
 ---
 
@@ -288,15 +288,15 @@ All raw audit directories (`20261101T095100Z`, `20261101T095721Z`, and `20261231
 │   ├── torque_analysis.png
 │   ├── baseline_vs_v020_comparison.png  # 4-panel Pre-Fix vs. v0.2.0 dashboard
 │   ├── v020_5run_benchmark.png          # 5-run consistency, 8-stage breakdown & 3D bucket scatter
-│   ├── v020_joint_and_conveyor.png      # v0.2.0 retuned PD joint tracking telemetry
-│   ├── audit_cycle_breakdown.png
-│   ├── audit_joint_tracking.png
-│   ├── audit_vision_and_grasp.png
-│   └── audit_conveyor_kinematics.png
+│   ├── v020_joint_and_conveyor.png      # Pre-Fix vs. v0.2.0 PD tracking error overlay
+│   ├── audit_cycle_breakdown.png        # v0.2.0 5-run per-workpiece cycle time & 8-stage breakdown
+│   ├── audit_joint_tracking.png         # v0.2.0 retuned PD joint tracking telemetry
+│   ├── audit_vision_and_grasp.png       # v0.2.0 5-run grasp check (50 grasps) & camera coverage
+│   └── audit_conveyor_kinematics.png    # v0.2.0 speed slew & 5-run loop progression
 ├── tests/
 │   └── test_sorting_core.py             # 14 unit & synthetic pinhole vision tests (pytest)
 ├── tools/
-│   ├── analyze_audit.py                 # Dependency-light telemetry parser & baseline audit plot generator
+│   ├── analyze_audit.py                 # Dependency-light v0.2.0 audit plot generator (--baseline optional)
 │   └── compare_runs.py                  # Pre-Fix vs. v0.2.0 multi-run comparator & dashboard generator
 └── src/
     └── jork_arm_description/
