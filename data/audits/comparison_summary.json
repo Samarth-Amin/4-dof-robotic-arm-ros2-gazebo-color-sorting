@@ -1,0 +1,163 @@
+{
+  "baseline_run_count": 2,
+  "v020_run_count": 5,
+  "baseline": {
+    "runs": [
+      "20261101T095100Z",
+      "20261101T095721Z"
+    ],
+    "cycle_mean_s": 11.537304246425629,
+    "cycle_std_s": 0.7659979004851011,
+    "attach_lat_mean_s": 1.4511215448379517,
+    "detach_lat_mean_s": 1.4014557957649232,
+    "cam_coverage_pct": 53.33333333333333,
+    "upright_accuracy_pct": 0.0,
+    "rms_error": {
+      "joint_1": 0.473234816332568,
+      "joint_2": 0.2164309621879639,
+      "joint_3": 0.22684561199637013,
+      "joint_4": 0.0197753714440025,
+      "finger_left_joint": 0.007940921230157558,
+      "finger_right_joint": 0.007442658258585144
+    },
+    "stage_means_s": {
+      "Approach": 1.1156372785568238,
+      "Attach Wait": 1.4512548565864563,
+      "Close & Check": 0.7923755884170531,
+      "Lift": 0.5529898762702942,
+      "Transport": 2.0665937066078186,
+      "Bucket Settle": 1.7692222952842713,
+      "Release & Open": 2.1808446049690247,
+      "Retract & Return": 1.6083905935287475
+    }
+  },
+  "v020": {
+    "runs": [
+      "20261231_v020_run01",
+      "20261231_v020_run02",
+      "20261231_v020_run03",
+      "20261231_v020_run04",
+      "20261231_v020_run05"
+    ],
+    "red_sorted_total": 25,
+    "blue_sorted_total": 25,
+    "distractors_skipped_total": 25,
+    "gt_red_in_bucket_total": 25,
+    "gt_blue_in_bucket_total": 25,
+    "gt_distractors_on_puck_total": 25,
+    "min_puck_dist_m": 0.1771,
+    "cycle_mean_s": 9.2532,
+    "cycle_std_s": 0.835762684801207,
+    "cycle_ci95_s": 0.23166159705915854,
+    "attach_lat_mean_s": 0.12784000000000045,
+    "detach_lat_mean_s": 0.1622000000000003,
+    "cam_coverage_pct": 100.0,
+    "color_precision_pct": 100.0,
+    "upright_accuracy_pct": 100.0,
+    "rms_error": {
+      "joint_1": 0.019879739459966947,
+      "joint_2": 0.01317209547537986,
+      "joint_3": 0.015667935567907566,
+      "joint_4": 0.002922934568073282,
+      "finger_left_joint": 0.0048868797892479745,
+      "finger_right_joint": 0.004362097171519119
+    },
+    "stage_means_s": {
+      "Approach": 1.4461199999999983,
+      "Attach Wait": 0.12784000000000045,
+      "Close & Check": 0.8429600000000015,
+      "Lift": 0.5438399999999983,
+      "Transport": 2.09228,
+      "Bucket Settle": 0.8709600000000005,
+      "Release & Open": 0.80536,
+      "Retract & Return": 2.52384
+    },
+    "per_run": [
+      {
+        "run_id": "20261231_v020_run01",
+        "sim_elapsed_s": 134.63,
+        "wall_elapsed_s": 715.83,
+        "rtf": 0.188,
+        "red": 5,
+        "blue": 5,
+        "dist": 5,
+        "gt_red": 5,
+        "gt_blue": 5,
+        "gt_dist": 5,
+        "min_puck_dist_m": 0.1771,
+        "cycle_mean_s": 9.29,
+        "cam_pct": 100.0,
+        "attach_lat_s": 0.126,
+        "detach_lat_s": 0.161
+      },
+      {
+        "run_id": "20261231_v020_run02",
+        "sim_elapsed_s": 133.87,
+        "wall_elapsed_s": 708.92,
+        "rtf": 0.189,
+        "red": 5,
+        "blue": 5,
+        "dist": 5,
+        "gt_red": 5,
+        "gt_blue": 5,
+        "gt_dist": 5,
+        "min_puck_dist_m": 0.1771,
+        "cycle_mean_s": 9.21,
+        "cam_pct": 100.0,
+        "attach_lat_s": 0.127,
+        "detach_lat_s": 0.163
+      },
+      {
+        "run_id": "20261231_v020_run03",
+        "sim_elapsed_s": 133.81,
+        "wall_elapsed_s": 702.43,
+        "rtf": 0.191,
+        "red": 5,
+        "blue": 5,
+        "dist": 5,
+        "gt_red": 5,
+        "gt_blue": 5,
+        "gt_dist": 5,
+        "min_puck_dist_m": 0.1771,
+        "cycle_mean_s": 9.18,
+        "cam_pct": 100.0,
+        "attach_lat_s": 0.133,
+        "detach_lat_s": 0.164
+      },
+      {
+        "run_id": "20261231_v020_run04",
+        "sim_elapsed_s": 135.02,
+        "wall_elapsed_s": 708.62,
+        "rtf": 0.191,
+        "red": 5,
+        "blue": 5,
+        "dist": 5,
+        "gt_red": 5,
+        "gt_blue": 5,
+        "gt_dist": 5,
+        "min_puck_dist_m": 0.1771,
+        "cycle_mean_s": 9.34,
+        "cam_pct": 100.0,
+        "attach_lat_s": 0.127,
+        "detach_lat_s": 0.16
+      },
+      {
+        "run_id": "20261231_v020_run05",
+        "sim_elapsed_s": 134.2,
+        "wall_elapsed_s": 510.27,
+        "rtf": 0.263,
+        "red": 5,
+        "blue": 5,
+        "dist": 5,
+        "gt_red": 5,
+        "gt_blue": 5,
+        "gt_dist": 5,
+        "min_puck_dist_m": 0.1771,
+        "cycle_mean_s": 9.25,
+        "cam_pct": 100.0,
+        "attach_lat_s": 0.126,
+        "detach_lat_s": 0.162
+      }
+    ]
+  }
+}

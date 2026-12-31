@@ -15,8 +15,8 @@ A simulation-based robotic manufacturing workcell combining a custom SolidWorks-
 
 * **Mechanical & Simulation Architecture:** SolidWorks-derived 4-DOF arm (`joint_1` waist yaw, `joint_2` shoulder pitch, `joint_3` wrist pitch, `joint_4` wrist roll) and two prismatic gripper fingers (`finger_left_joint`, `finger_right_joint`), integrated with a 15-carrier closed-loop stadium conveyor ($P_{\mathrm{loop}} = 2.8796\text{ m}$) in ROS 2 Jazzy and Gazebo Harmonic.
 * **Moving-Conveyor Interception & Control:** Closed-form constrained-pose inverse kinematics ($q_3 = -q_2$) with explicit joint-limit/reachability checks, velocity-capped $60\text{ Hz}$ fifth-order quintic trajectories seeded from measured `/joint_states`, explicit-Euler-stable PD gains, and slewed belt-speed synchronisation ($42 \rightarrow 6 \rightarrow 16\text{ mm/s}$ with $0.08\text{ m/s}^2$ acceleration limiting).
-* **v0.2.0 Fixes & Live Gazebo Verification:** Replaced the broken generator-wrapped controller with modular `sorting_core.py` + `vision_sorting_cell.py`, resolved Gazebo Harmonic's spawn-attached `DetachableJoint` bug with `startup_detach` + bridged `state` confirmation topics, retuned unstable `joint_3`/`joint_4` PD gains, upgraded to camera-primary HSV/RGB + PCA pose classification with `depth=1` latest-frame QoS, and added a 14-test `pytest` suite plus expanded CI checks.
-* **Measured 2-Run Pre-Fix Baseline (`20261101T095100Z` & `20261101T095721Z`):** Preserved under `data/audits/` (`10/10` targets sorted and `5/5` distractors skipped in both runs; mean cycle times `11.89 s` and `11.18 s`).
+* **v0.2.0 Fixes & Full 5-Run Live Gazebo Verification:** Replaced the broken generator-wrapped controller with modular `sorting_core.py` + `vision_sorting_cell.py`, resolved Gazebo Harmonic's spawn-attached `DetachableJoint` bug with `startup_detach` + bridged `state` confirmation topics, retuned unstable `joint_3`/`joint_4` PD gains, upgraded to camera-primary HSV/RGB + PCA pose classification with `depth=1` latest-frame QoS, added a staggered 3×2 bucket drop-slot planner (`[-34, 0, +34, -34, +34] mm` tangential offsets), and validated across **5 full 15-workpiece live Gazebo Harmonic runs** (`75/75` workpieces verified: `25/25 RED`, `25/25 BLUE`, `25/25` distractors upright).
+* **Baseline vs. v0.2.0 Measured Gains (`data/audits/comparison_summary.json`):** Mean target cycle time improved from `11.54 ± 0.77 s` (`n=2` pre-fix) to **`9.25 ± 0.84 s`** (`n=5` v0.2.0, **`19.8%` faster**), attach/detach confirmation latency dropped **`-91.2%` / `-88.4%`** (`1.45 s → 0.13 s` and `1.40 s → 0.16 s`), camera coverage rose from **`53.3% → 100.0%`**, upright pose accuracy rose from **`0.0% → 100.0%`**, and `joint_1`–`joint_4` RMS tracking errors dropped **`85.2%–95.8%`**.
 
 ---
 
@@ -96,7 +96,8 @@ python3 -W error::DeprecationWarning src/jork_arm_description/scripts/check_proj
 python3 -m pytest -v tests/test_sorting_core.py
 python3 src/jork_arm_description/scripts/vision_sorting_cell.py --self-test
 python3 src/jork_arm_description/scripts/pick_and_place_demo.py --self-test
-python3 tools/analyze_audit.py       # Regenerate the 4 audit plots from data/audits/ (no pandas required)
+python3 tools/analyze_audit.py       # Regenerate the 4 pre-fix baseline audit plots (no pandas required)
+python3 tools/compare_runs.py        # Compare pre-fix baseline vs. v0.2.0 5-run benchmark & regenerate 3 comparison plots
 python3 sync_docs_and_plots.py       # Regenerate workspace, quintic trajectory, and torque plots
 ```
 
@@ -141,6 +142,8 @@ During live Gazebo Harmonic (`dt = 0.002 s`) testing, the baseline `joint_3` gai
 | **`joint_3`** | `140`, `16.0` (unstable) | `220`, `1.6`, `±50 N·m` | `+0.0031 rad`, `pitch = +0.0058 rad` (was `+0.140 rad`), zero chatter |
 | **`joint_4`** | `45`, `6.0` | `60`, `0.6`, `±25 N·m` | `0.0000 rad` steady error |
 | **`finger_left/right`** | `240`, `12.0` | `240`, `12.0`, `±70 N` | Smoothly clears puck rim by `~4.6 mm` |
+
+![Commanded vs. Measured Joint Tracking Telemetry (v0.2.0 Run 5, Retuned PD)](media/v020_joint_and_conveyor.png)
 
 ![Commanded vs. Measured Joint Tracking Telemetry (Pre-Fix 2-Run Baseline)](media/audit_joint_tracking.png)
 
@@ -188,44 +191,71 @@ The 15 carrier pucks circulate around the $2.8796\text{ m}$ stadium loop under a
 2. **Camera-Primary HSV/RGB Vision & Pose Classification:** Uses exact pinhole back-projection matching `sorting_cell.sdf` (`RPY=(0, +pi/2, 0)`), two-pass height parallax correction (`z_top = 0.122 m` upright / `0.088 m` fallen), metric PCA extent classification (fixing the `len(xs) > 150` bug that mislabeled upright `22×22 mm` blocks spanning `~260–324 px` as `Tilted/Fallen`), `cv2.connectedComponentsWithStats` (with pure-NumPy BFS fallback), `depth=1` latest-frame QoS, callback draining, fresh-frame wait near pickup, and `allow_metadata_fallback:=false` by default.
 3. **Bounded Tracker & Honest Grasp Evaluation:** Syncs tracker velocity hints during belt speed ramps and falls back to `conveyor.part_world_xy()` when camera age `> 0.25 s` or deviation `> 15 mm`. Waits for finger velocity settling before evaluating grasp state (`STILL_MOVING` / `EMPTY_CLOSE` / `OBJECT_PRESENT`), never overwrites empty grasps with a weld flag, and refuses to open/detach unless drop-pose arrival passes within tolerance.
 
-### Live Verification (`v0.2.0`)
-* **Headless Gazebo Harmonic 8.16.0 (`40.9 s` sim, `avg_rtf = 0.234`):**
-  * Startup detach confirmed `15/15` detached at `sim = 0.100 s`; post-detach seating `xy_err <= 0.44 mm`, `tilt = 0.0°`.
-  * Across the full run: `min_puck_dist = 0.1771 m` (zero overlap), `max_seated_xy_err = 3.00 mm`, `max_seated_tilt = 0.63°`.
-  * `GRASP_EMPTY_RECOVERY = 0`, `ATTACH_FAILED_RECOVERY = 0`: `part_01` (`RED`) landed flush in `bucket_red` at `(-0.0349, 0.2264, 0.038)`, `part_02` (`RED`) stacked cleanly at `(-0.0347, 0.2262, 0.094)` (`0.2 mm` XY alignment), `part_03` (`YELLOW`) skipped on `puck_3` (`dist = 2.04 mm`), `part_04` (`BLUE`) landed flush in `bucket_blue` at `(-0.0334, -0.2267, 0.038)`.
-* **Full 15-Workpiece Live ROS 2 Jazzy DDS Harness (`allow_metadata_fallback=False`, synthetic bridge):** `5/5 RED`, `5/5 BLUE`, `5/5` distractors skipped, `15/15` classified `Upright`, `0` faults.
+### Live Verification (`v0.2.0` — 5 Full 15-Workpiece Gazebo Harmonic Runs)
+* **5-Run Live Headless Gazebo Harmonic 8.16.0 Suite (`data/audits/20261231_v020_run01..05/`):** Executed with isolated `ROS_DOMAIN_ID` (`11–15`) and `GZ_PARTITION` (`jork_bench_r1..r5`), staggered 3-column × 2-layer bucket drop slots (`slot_offsets_m = (-0.034, 0.0, +0.034, -0.034, +0.034) m` tangential inside the `124 × 124 mm` bucket cavity), and `allow_metadata_fallback=False`.
+  * **5 / 5 runs exited `0`** with `GRASP_EMPTY_RECOVERY = 0`, `ATTACH_FAILED_RECOVERY = 0`, and `min_puck_dist = 0.1771 m` (zero carrier overlap across `100,199` sampled poses).
+  * **75 / 75 workpieces verified against 3D Gazebo `/pose/info` ground truth:** `25/25 RED` in `bucket_red`, `25/25 BLUE` in `bucket_blue`, and `25/25` distractors upright on their carrier pucks (`0.0°` max tilt, `≤ 2.0 mm` max cross-track error).
+  * **75 / 75 camera detections** (`100.0%` coverage, `0` fallbacks, `100.0%` colour precision, `100.0%` upright pose accuracy).
 * **Automated Static & Unit Checks:** `check_project_consistency.py` → **`32 passed, 4 warnings, 0 failures`**; `pytest tests/test_sorting_core.py` → **`14/14 passed`**.
 
 ---
 
-## 8. Measured 2-Run Pre-Fix Baseline Benchmark
+## 8. Pre-Fix Baseline (`n=2`) vs. v0.2.0 (`n=5`) Live Gazebo Benchmark
+
+All raw audit directories (`20261101T095100Z`, `20261101T095721Z`, and `20261231_v020_run01`–`run05`) are preserved under `data/audits/` and aggregated by `tools/compare_runs.py` into `data/audits/comparison_summary.json`.
+
+![Pre-Fix Baseline vs. v0.2.0 Live Gazebo Harmonic Comparison](media/baseline_vs_v020_comparison.png)
+
+![v0.2.0 5-Run Consistency, 8-Stage Breakdown & 3D Bucket Landing Scatter](media/v020_5run_benchmark.png)
+
+### Aggregate Comparison: Pre-Fix Baseline (`n=2`) vs. v0.2.0 (`n=5`)
+
+| Benchmark Metric | Pre-Fix Baseline (`n=2`) | v0.2.0 (`n=5` Live Runs) | Delta |
+| :--- | :--- | :--- | :--- |
+| **3D GT `RED` Bucket Landings** | Not verified offline | **`25 / 25 (100%)`** | Verified via `/pose/info` |
+| **3D GT `BLUE` Bucket Landings** | Not verified offline | **`25 / 25 (100%)`** | Verified via `/pose/info` |
+| **3D GT Distractors Upright on Puck** | Not verified offline | **`25 / 25 (100%)`** (`0.0°` tilt, `≤ 2.0 mm` err) | Zero collisions (`0.1771 m` min puck dist) |
+| **Camera Detection Coverage** | `53.3%` | **`100.0%`** (`75 / 75`, `0` fallback) | **`+46.7 pp`** |
+| **Colour Precision (when detected)** | `100.0%` | **`100.0%`** | Maintained |
+| **Upright Pose Classification Accuracy** | `0.0%` (`len(xs) > 150` bug) | **`100.0%`** (`75 / 75`) | **`+100.0 pp`** |
+| **Mean Target Cycle Time ($\pm$ SD, sim s)** | `11.54 ± 0.77 s` | **`9.25 ± 0.84 s`** (95% CI `±0.23 s`) | **`-19.8%`** (`19.8%` faster) |
+| **Attach Confirmation Latency (sim s)** | `1.451 s` (`gz topic` CLI) | **`0.128 s`** (bridged `Empty` + `state`) | **`-91.2%`** (`11.4×` faster) |
+| **Detach Confirmation Latency (sim s)** | `1.401 s` (`gz topic` CLI) | **`0.162 s`** (bridged `Empty` + `state`) | **`-88.4%`** (`8.6×` faster) |
+| **`joint_1` RMS Tracking Error** | `0.473 rad` | **`0.020 rad`** | **`-95.8%`** |
+| **`joint_2` RMS Tracking Error** | `0.216 rad` | **`0.013 rad`** | **`-93.9%`** |
+| **`joint_3` RMS Tracking Error** | `0.227 rad` | **`0.016 rad`** | **`-93.1%`** |
+| **`joint_4` RMS Tracking Error** | `0.020 rad` | **`0.003 rad`** | **`-85.2%`** |
+| **`finger_left` / `finger_right` RMS Error** | `7.94 / 7.44 mm` | **`4.89 / 4.36 mm`** | **`-38.5% / -41.4%`** |
+
+### Per-Run v0.2.0 Live Gazebo Harmonic Summary (`data/audits/20261231_v020_run01..05/`)
+
+| Run ID | `RED` / `BLUE` / `DIST` (GT) | Min Puck Dist | Max Cross-Track / Tilt | Sim (s) / Wall (s) | RTF | Mean Cycle (s) | Cam % | Attach / Detach (s) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`20261231_v020_run01`** | `5/5` / `5/5` / `5/5` | `0.1771 m` | `1.8 mm` / `0.0°` | `134.63 / 715.83` | `0.188` | `9.29 s` | `100.0%` | `0.126 / 0.161` |
+| **`20261231_v020_run02`** | `5/5` / `5/5` / `5/5` | `0.1771 m` | `1.3 mm` / `0.0°` | `133.87 / 708.92` | `0.189` | `9.21 s` | `100.0%` | `0.127 / 0.163` |
+| **`20261231_v020_run03`** | `5/5` / `5/5` / `5/5` | `0.1771 m` | `1.4 mm` / `0.0°` | `133.81 / 702.43` | `0.191` | `9.18 s` | `100.0%` | `0.133 / 0.164` |
+| **`20261231_v020_run04`** | `5/5` / `5/5` / `5/5` | `0.1771 m` | `2.0 mm` / `0.0°` | `135.02 / 708.62` | `0.191` | `9.34 s` | `100.0%` | `0.127 / 0.160` |
+| **`20261231_v020_run05`** | `5/5` / `5/5` / `5/5` | `0.1771 m` | `1.5 mm` / `0.0°` | `134.20 / 510.27` | `0.263` | `9.25 s` | `100.0%` | `0.126 / 0.162` |
+
+*(Runs 1–2 and 3–4 executed concurrently in 2-run waves; Run 5 ran solo, raising RTF from `~0.19` to `0.263`.)*
+
+### Mean 8-Stage Manipulation Duration per Target Workpiece (Sim s)
+
+| Stage # | Manipulation Phase | Pre-Fix Mean (`n=2`) | v0.2.0 Mean (`n=5`) | Delta |
+| :--- | :--- | :--- | :--- | :--- |
+| **1** | **Approach (`pre_descent` + `final_descent`)** | `1.12 s` | `1.45 s` | `+0.33 s` |
+| **2** | **Attach Confirmation Wait (`attach_requested → result`)** | `1.45 s` | **`0.13 s`** | **`-1.32 s`** |
+| **3** | **Finger Closure & Check (`gripper_close`)** | `0.79 s` | `0.84 s` | `+0.05 s` |
+| **4** | **Lift Clear of Cradle (`lift_clear_of_cradle`)** | `0.55 s` | `0.54 s` | `-0.01 s` |
+| **5** | **Transport to Bucket Hover (`transport_to_bucket_hover`)** | `2.07 s` | `2.09 s` | `+0.02 s` |
+| **6** | **Bucket Final Descent & Arrival Settle** | `1.77 s` | **`0.87 s`** | **`-0.90 s`** |
+| **7** | **Release & Detach Confirmation (`detach_requested → result`)** | `2.18 s` | **`0.81 s`** | **`-1.37 s`** |
+| **8** | **Retract & Return to Side-Ready Posture** | `1.61 s` | `2.52 s` | `+0.91 s` |
+| **Total** | **Complete Target Manipulation Cycle** | **`11.54 s`** | **`9.25 s`** | **`-2.28 s (-19.8%)`** |
 
 ![Measured 15-Block Cycle Time & Phase Breakdown (Pre-Fix Baseline)](media/audit_cycle_breakdown.png)
 
-| Benchmark Metric | Run 1 (`20261101T095100Z`) | Run 2 (`20261101T095721Z`) | Combined 2-Run Baseline |
-| :--- | :--- | :--- | :--- |
-| **Red Target Workpieces Sorted** | `5 / 5 (100%)` | `5 / 5 (100%)` | `10 / 10` release confirmed at drop pose |
-| **Blue Target Workpieces Sorted** | `5 / 5 (100%)` | `5 / 5 (100%)` | `10 / 10` release confirmed at drop pose |
-| **Distractor Workpieces Skipped** | `5 / 5 (100%)` | `5 / 5 (100%)` | `10 / 10` circulated past pickup window |
-| **Mean Target Cycle Time ($\pm$ SD)** | `11.89 s ± 0.75 s` | `11.18 s ± 0.63 s` | `11.54 s` overall mean (`10.69–13.19 s` range) |
-| **Mean Attach Confirmation Latency** | `1.49 s ± 0.34 s` | `1.42 s ± 0.24 s` | `1.45 s` (pre-bridge `gz topic` CLI baseline) |
-| **Mean Detach Confirmation Latency** | `1.50 s ± 0.38 s` | `1.30 s ± 0.04 s` | `1.40 s` (pre-bridge `gz topic` CLI baseline) |
-| **Drop-Pose Joint Settling Error** | `0.028 rad mean (≤ 0.033 rad)` | `0.028 rad mean (≤ 0.033 rad)` | `20 / 20` arrivals within $0.06\text{ rad}$ tolerance |
-| **Total Run Elapsed Wall Time** | `173.10 s` ($3.20\text{ m}$ belt travel) | `166.57 s` ($3.17\text{ m}$ belt travel) | $1.10\text{–}1.11$ conveyor loops completed |
-
-### Mean 8-Stage Manipulation Duration per Target Workpiece (Pre-Fix Baseline)
-
-| Stage # | Manipulation Phase | Run 1 Mean (s) | Run 2 Mean (s) | Share of Cycle (%) |
-| :--- | :--- | :--- | :--- | :--- |
-| **1** | **Approach (`pre_descent` + `final_descent`)** | `1.12 s` | `1.11 s` | `9.7%` |
-| **2** | **Attach Confirmation Wait (`hold_during_attach`)** | `1.49 s` | `1.42 s` | `12.6%` |
-| **3** | **Finger Closure & Check (`gripper_close_after_attach`)** | `0.86 s` | `0.72 s` | `6.9%` |
-| **4** | **Lift Clear of Cradle (`lift_clear_of_cradle`)** | `0.56 s` | `0.55 s` | `4.8%` |
-| **5** | **Transport to Bucket Hover (`transport_to_bucket_hover`)** | `2.15 s` | `1.99 s` | `17.9%` |
-| **6** | **Bucket Final Descent & Arrival Settle** | `1.75 s` | `1.78 s` | `15.3%` |
-| **7** | **Jaw Opening & Detach Confirmation (`release`)** | `2.34 s` | `2.02 s` | `18.9%` |
-| **8** | **Retract & Return to Side-Ready Posture** | `1.62 s` | `1.60 s` | `13.9%` |
-| **Total** | **Complete Target Manipulation Cycle** | **`11.89 s`** | **`11.18 s`** | **`100.0%`** |
+*(Note: Pre-fix Runs 1 and 2 (`20261101T095100Z`, `20261101T095721Z`) remain archived unchanged under `data/audits/` with their original `tools/analyze_audit.py` charts.)*
 
 ---
 
@@ -234,7 +264,7 @@ The 15 carrier pucks circulate around the $2.8796\text{ m}$ stadium loop under a
 * Transport still uses Gazebo's `DetachableJoint` constraint during slews (not pure frictional Fin Ray contact), and finger friction is tuned to `mu = 250`.
 * `joint_2` URDF effort limit is `90 N·m` (above the `10.71 N·m` reference actuator estimate), so actuator saturation is not modeled.
 * Under the 4-DOF horizontal-tool constraint ($q_3 = -q_2$), radial reach shifts `-17.6 mm` at `Z_grasp_fallen = 0.080 m` and `+44.1 mm` at bucket drop `Z = 0.175 m` (inside the `±62 mm` inner bucket cavity).
-* Release confirmation checks Gazebo's `DetachableJoint` state topic rather than independent 3D bucket occupancy sensing.
+* Release confirmation inside the ROS 2 controller checks Gazebo's `DetachableJoint` state topic rather than live 3D bucket occupancy sensing; the 3D bucket landings and upright distractor poses reported above for `v0.2.0` (`25/25 RED`, `25/25 BLUE`, `25/25` distractors) were verified offline against Gazebo `/pose/info` logs.
 
 ---
 
@@ -248,12 +278,17 @@ The 15 carrier pucks circulate around the $2.8796\text{ m}$ stadium loop under a
 ├── sync_docs_and_plots.py               # Generates workspace, trajectory & torque plots
 ├── data/
 │   └── audits/
+│       ├── comparison_summary.json      # Aggregated Pre-Fix vs. v0.2.0 5-run benchmark metrics
 │       ├── 20261101T095100Z/            # Pre-fix Run 1 summary JSON, phase events & gzipped telemetry
-│       └── 20261101T095721Z/            # Pre-fix Run 2 summary JSON, phase events & gzipped telemetry
+│       ├── 20261101T095721Z/            # Pre-fix Run 2 summary JSON, phase events & gzipped telemetry
+│       └── 20261231_v020_run01..05/     # 5 live Gazebo Harmonic v0.2.0 audits + ground_truth_validation.json
 ├── media/
 │   ├── workspace_envelope.png
 │   ├── quintic_trajectories.png
 │   ├── torque_analysis.png
+│   ├── baseline_vs_v020_comparison.png  # 4-panel Pre-Fix vs. v0.2.0 dashboard
+│   ├── v020_5run_benchmark.png          # 5-run consistency, 8-stage breakdown & 3D bucket scatter
+│   ├── v020_joint_and_conveyor.png      # v0.2.0 retuned PD joint tracking telemetry
 │   ├── audit_cycle_breakdown.png
 │   ├── audit_joint_tracking.png
 │   ├── audit_vision_and_grasp.png
@@ -261,7 +296,8 @@ The 15 carrier pucks circulate around the $2.8796\text{ m}$ stadium loop under a
 ├── tests/
 │   └── test_sorting_core.py             # 14 unit & synthetic pinhole vision tests (pytest)
 ├── tools/
-│   └── analyze_audit.py                 # Dependency-light telemetry parser & audit plot generator
+│   ├── analyze_audit.py                 # Dependency-light telemetry parser & baseline audit plot generator
+│   └── compare_runs.py                  # Pre-Fix vs. v0.2.0 multi-run comparator & dashboard generator
 └── src/
     └── jork_arm_description/
         ├── CMakeLists.txt

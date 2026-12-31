@@ -1,0 +1,239 @@
+{
+  "run_idx": 5,
+  "domain_id": 15,
+  "gz_partition": "jork_bench_r5",
+  "sorter_rc": 0,
+  "timed_out": false,
+  "wall_elapsed_s": 521.54,
+  "pose_samples": 16505,
+  "min_puck_dist_m": 0.1771,
+  "red_in_bucket": 5,
+  "blue_in_bucket": 5,
+  "distractors_on_puck": 5,
+  "max_distractor_tilt_deg": 0.0,
+  "audit_subdir": "data/audits/20261231_v020_run05",
+  "parts": {
+    "part_01": {
+      "color": "RED",
+      "xyz": [
+        -0.0022,
+        0.2328,
+        0.038
+      ],
+      "tilt_deg": 0.0,
+      "in_bucket": true,
+      "local_xy": [
+        0.0414,
+        -0.0331
+      ]
+    },
+    "part_02": {
+      "color": "RED",
+      "xyz": [
+        -0.0348,
+        0.2265,
+        0.038
+      ],
+      "tilt_deg": 0.0,
+      "in_bucket": true,
+      "local_xy": [
+        0.0437,
+        0.0
+      ]
+    },
+    "part_03": {
+      "color": "YELLOW",
+      "xyz": [
+        0.2163,
+        -0.4965,
+        0.094
+      ],
+      "tilt_deg": 0.0,
+      "puck_world_xy_at_sorter_exit": [
+        0.2166,
+        -0.4945
+      ],
+      "cross_track_err_m": 0.0003,
+      "along_track_delta_after_exit_m": -0.002,
+      "on_puck_upright_at_z94mm": true
+    },
+    "part_04": {
+      "color": "BLUE",
+      "xyz": [
+        -0.0656,
+        -0.216,
+        0.038
+      ],
+      "tilt_deg": 0.0,
+      "in_bucket": true,
+      "local_xy": [
+        0.0415,
+        -0.0325
+      ]
+    },
+    "part_05": {
+      "color": "PURPLE",
+      "xyz": [
+        0.4535,
+        -0.648,
+        0.094
+      ],
+      "tilt_deg": 0.0,
+      "puck_world_xy_at_sorter_exit": [
+        0.4546,
+        -0.65
+      ],
+      "cross_track_err_m": 0.0011,
+      "along_track_delta_after_exit_m": 0.002,
+      "on_puck_upright_at_z94mm": true
+    },
+    "part_06": {
+      "color": "BLUE",
+      "xyz": [
+        -0.0331,
+        -0.2264,
+        0.038
+      ],
+      "tilt_deg": 0.0,
+      "in_bucket": true,
+      "local_xy": [
+        0.0432,
+        0.0016
+      ]
+    },
+    "part_07": {
+      "color": "BLUE",
+      "xyz": [
+        -0.0005,
+        -0.2353,
+        0.038
+      ],
+      "tilt_deg": 0.0,
+      "in_bucket": true,
+      "local_xy": [
+        0.0433,
+        0.0354
+      ]
+    },
+    "part_08": {
+      "color": "BLUE",
+      "xyz": [
+        -0.0658,
+        -0.2163,
+        0.094
+      ],
+      "tilt_deg": 0.0,
+      "in_bucket": true,
+      "local_xy": [
+        0.0418,
+        -0.0326
+      ]
+    },
+    "part_09": {
+      "color": "ORANGE",
+      "xyz": [
+        0.4968,
+        0.1085,
+        0.094
+      ],
+      "tilt_deg": 0.0,
+      "puck_world_xy_at_sorter_exit": [
+        0.4966,
+        0.1065
+      ],
+      "cross_track_err_m": 0.0002,
+      "along_track_delta_after_exit_m": 0.002,
+      "on_puck_upright_at_z94mm": true
+    },
+    "part_10": {
+      "color": "RED",
+      "xyz": [
+        -0.0719,
+        0.2137,
+        0.038
+      ],
+      "tilt_deg": 0.0,
+      "in_bucket": true,
+      "local_xy": [
+        0.0409,
+        0.0392
+      ]
+    },
+    "part_11": {
+      "color": "CYAN",
+      "xyz": [
+        0.4895,
+        0.4879,
+        0.094
+      ],
+      "tilt_deg": 0.0,
+      "puck_world_xy_at_sorter_exit": [
+        0.4908,
+        0.4899
+      ],
+      "cross_track_err_m": 0.0013,
+      "along_track_delta_after_exit_m": -0.002,
+      "on_puck_upright_at_z94mm": true
+    },
+    "part_12": {
+      "color": "RED",
+      "xyz": [
+        -0.0053,
+        0.2319,
+        0.094
+      ],
+      "tilt_deg": 0.0,
+      "in_bucket": true,
+      "local_xy": [
+        0.0413,
+        -0.0299
+      ]
+    },
+    "part_13": {
+      "color": "RED",
+      "xyz": [
+        -0.0672,
+        0.2163,
+        0.094
+      ],
+      "tilt_deg": 0.0,
+      "in_bucket": true,
+      "local_xy": [
+        0.0423,
+        0.0339
+      ]
+    },
+    "part_14": {
+      "color": "GREEN",
+      "xyz": [
+        0.2151,
+        0.2715,
+        0.094
+      ],
+      "tilt_deg": 0.0,
+      "puck_world_xy_at_sorter_exit": [
+        0.2166,
+        0.2735
+      ],
+      "cross_track_err_m": 0.0015,
+      "along_track_delta_after_exit_m": -0.002,
+      "on_puck_upright_at_z94mm": true
+    },
+    "part_15": {
+      "color": "BLUE",
+      "xyz": [
+        -0.0004,
+        -0.2328,
+        0.094
+      ],
+      "tilt_deg": 0.0,
+      "in_bucket": true,
+      "local_xy": [
+        0.0408,
+        0.0349
+      ]
+    }
+  },
+  "run_id": "20261231_v020_run05",
+  "max_distractor_cross_track_err_m": 0.0015
+}

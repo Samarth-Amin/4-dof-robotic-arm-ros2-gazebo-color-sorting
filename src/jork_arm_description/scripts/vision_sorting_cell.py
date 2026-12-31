@@ -176,6 +176,7 @@ class VisionSortingCell(Node if ROS2_AVAILABLE else object):  # type: ignore[mis
         self.pending_ids: List[int] = [p.part_id for p in sorted(self.conveyor.parts, key=lambda x: x.s0)]
         self.part_results: List[Dict[str, Any]] = []
         self.audit_fault_log: List[Dict[str, Any]] = []
+        self.bucket_drop_counts: Dict[str, int] = {k: 0 for k in self.buckets}
         self.last_belt_time_sec: Optional[float] = None
         self.run_wall_start = time.monotonic()
         self.run_sim_start = 0.0
@@ -891,8 +892,25 @@ class VisionSortingCell(Node if ROS2_AVAILABLE else object):  # type: ignore[mis
                 }
 
             self.fsm.start_cycle()
+            t_start_sim = self.now_sim_sec()
             z_grasp = self.kin.z_grasp_fallen if pose_state == "Tilted/Fallen" else self.kin.z_grasp_upright
             open_pos = 0.018 if pose_state == "Tilted/Fallen" else 0.015
+            if self.recorder is not None:
+                mx, my = self.conveyor.part_world_xy(part)
+                self.recorder.log_phase(
+                    self.now_wall_sec(),
+                    t_start_sim,
+                    "part",
+                    "target_interception_started",
+                    part.part_id,
+                    {
+                        "color": color,
+                        "pose_state": pose_state,
+                        "z_grasp_m": z_grasp,
+                        "model_pickup_xy_m": [mx, my],
+                        "used_metadata_fallback": used_fallback,
+                    },
+                )
             self._set_belt_speed(GRASP_SPEED_MPS, part.part_id)
 
             self.move_puck_tracked(
@@ -948,9 +966,27 @@ class VisionSortingCell(Node if ROS2_AVAILABLE else object):  # type: ignore[mis
                     "time_s": self.now_wall_sec() - t_start,
                 }
 
+            t_att_req_sim = self.now_sim_sec()
+            if self.recorder is not None:
+                self.recorder.log_phase(
+                    self.now_wall_sec(), t_att_req_sim, "grasp", "attach_requested", part.part_id, {"model": part.name}
+                )
             attached = self._command_and_confirm_weld(
                 part.part_id, "attach", timeout_s=0.80, retry_interval_s=0.15, min_settle_s=0.12
             )
+            t_att_done_sim = self.now_sim_sec()
+            if self.recorder is not None:
+                self.recorder.log_phase(
+                    self.now_wall_sec(),
+                    t_att_done_sim,
+                    "grasp",
+                    "attach_result",
+                    part.part_id,
+                    {
+                        "confirmed_by_gazebo": bool(attached),
+                        "latency_sim_s": float(t_att_done_sim - t_att_req_sim),
+                    },
+                )
             if not attached:
                 self.log_error(f"part_{part.part_id:02d}: attach unconfirmed; aborting lift and recovering.")
                 self.move_puck_tracked(
@@ -965,6 +1001,7 @@ class VisionSortingCell(Node if ROS2_AVAILABLE else object):  # type: ignore[mis
                     "action": "SKIP (Attach Failed)",
                     "outcome": "ATTACH_FAILED_RECOVERY",
                     "time_s": self.now_wall_sec() - t_start,
+                    "sim_time_s": self.now_sim_sec() - t_start_sim,
                 }
 
             self.move_puck_tracked(
@@ -972,9 +1009,20 @@ class VisionSortingCell(Node if ROS2_AVAILABLE else object):  # type: ignore[mis
             )
             self._set_belt_speed(TRANSPORT_SPEED_MPS, part.part_id)
 
+            # Staggered 3-column x 2-layer drop slots inside the 124x124 mm bucket cavity
+            # so 5 blocks never form a tall tower that collides during later swings.
             bx, by, bz = self.buckets[color]
-            ik_hover = self.kin.solve_ik(bx, by, 0.220, roll=0.0)
-            ik_drop = self.kin.solve_ik(bx, by, bz, roll=0.0)
+            slot_idx = self.bucket_drop_counts.get(color, 0)
+            slot_offsets_m = (-0.034, 0.0, 0.034, -0.034, 0.034)
+            tan_offset = slot_offsets_m[slot_idx % len(slot_offsets_m)]
+            base_yaw = math.atan2(by - self.kin.y0, bx - self.kin.x0)
+            r_drop = self.kin.horizontal_radius_for_z(bz)
+            dyaw = tan_offset / max(r_drop, 0.05)
+            drop_yaw = base_yaw + dyaw
+            dx_slot = self.kin.x0 + r_drop * math.cos(drop_yaw)
+            dy_slot = self.kin.y0 + r_drop * math.sin(drop_yaw)
+            ik_hover = self.kin.solve_ik(dx_slot, dy_slot, 0.220, roll=0.0)
+            ik_drop = self.kin.solve_ik(dx_slot, dy_slot, bz, roll=0.0)
             self.move_quintic([*ik_hover.q, -0.012, -0.012], 1.6, "transport_to_bucket_hover", part.part_id)
             drop_err = self.move_quintic([*ik_drop.q, -0.012, -0.012], 0.8, "bucket_final_descent", part.part_id)
 
@@ -982,6 +1030,21 @@ class VisionSortingCell(Node if ROS2_AVAILABLE else object):  # type: ignore[mis
             while stage == SortingStage.DROP_CHECK:
                 drop_err = self.move_quintic([*ik_drop.q, -0.012, -0.012], 0.5, "bucket_arrival_retry", part.part_id)
                 stage = self.fsm.on_drop_arrival_check(drop_err <= drop_tol_rad, drop_err)
+
+            if self.recorder is not None:
+                self.recorder.log_phase(
+                    self.now_wall_sec(),
+                    self.now_sim_sec(),
+                    "bucket",
+                    "drop_pose_arrival_check",
+                    part.part_id,
+                    {
+                        "arrived": stage != SortingStage.SAFE_ABORT,
+                        "bucket": color,
+                        "slot_idx": slot_idx,
+                        "max_joint_error_rad": float(drop_err),
+                    },
+                )
 
             if stage == SortingStage.SAFE_ABORT:
                 self.log_error(f"part_{part.part_id:02d}: SAFE_ABORT ({'; '.join(self.fsm.state.faults)})")
@@ -993,9 +1056,15 @@ class VisionSortingCell(Node if ROS2_AVAILABLE else object):  # type: ignore[mis
                     "action": f"ABORT -> {color}",
                     "outcome": "SAFE_ABORT_NOT_RELEASED",
                     "time_s": self.now_wall_sec() - t_start,
+                    "sim_time_s": self.now_sim_sec() - t_start_sim,
                 }
 
             self.move_quintic([*ik_drop.q, 0.016, 0.016], 0.35, "open_jaws_at_drop_pose", part.part_id)
+            t_det_req_sim = self.now_sim_sec()
+            if self.recorder is not None:
+                self.recorder.log_phase(
+                    self.now_wall_sec(), t_det_req_sim, "release", "detach_requested", part.part_id, {"model": part.name}
+                )
             released = self._command_and_confirm_weld(
                 part.part_id, "detach", timeout_s=0.45, retry_interval_s=0.15, min_settle_s=0.15
             )
@@ -1005,6 +1074,24 @@ class VisionSortingCell(Node if ROS2_AVAILABLE else object):  # type: ignore[mis
                     part.part_id, "detach", timeout_s=0.45, retry_interval_s=0.15, min_settle_s=0.15
                 )
                 stage = self.fsm.on_release_result(released)
+            t_det_done_sim = self.now_sim_sec()
+
+            if self.recorder is not None:
+                self.recorder.log_phase(
+                    self.now_wall_sec(),
+                    t_det_done_sim,
+                    "release",
+                    "detach_result",
+                    part.part_id,
+                    {
+                        "arm_arrived": True,
+                        "confirmed_by_gazebo": bool(released),
+                        "slot_idx": slot_idx,
+                        "latency_sim_s": float(t_det_done_sim - t_det_req_sim),
+                    },
+                )
+            if released:
+                self.bucket_drop_counts[color] = slot_idx + 1
 
             self.move_quintic([*ik_hover.q, 0.016, 0.016], 0.40, "retract_from_bucket", part.part_id)
             self.move_quintic(READY_POSE, 0.65, "return_to_ready", part.part_id)
@@ -1012,7 +1099,17 @@ class VisionSortingCell(Node if ROS2_AVAILABLE else object):  # type: ignore[mis
             self._set_belt_speed(CRUISE_SPEED_MPS, part.part_id)
 
             elapsed = self.now_wall_sec() - t_start
+            elapsed_sim = self.now_sim_sec() - t_start_sim
             outcome = "RELEASE_CONFIRMED_AND_ARM_SETTLED" if released else "SAFE_ABORT_RELEASE_FAILED"
+            if self.recorder is not None:
+                self.recorder.log_phase(
+                    self.now_wall_sec(),
+                    self.now_sim_sec(),
+                    "part",
+                    "sequence_finished",
+                    part.part_id,
+                    {"arm_arrived": True, "release_confirmed": bool(released), "outcome": outcome},
+                )
             return {
                 "id": part.part_id,
                 "color": color,
@@ -1020,6 +1117,8 @@ class VisionSortingCell(Node if ROS2_AVAILABLE else object):  # type: ignore[mis
                 "action": f"SORT -> {color}",
                 "outcome": outcome,
                 "time_s": elapsed,
+                "sim_time_s": elapsed_sim,
+                "slot_idx": slot_idx,
             }
         except IKReachabilityError as exc:
             self._record_fault("ik_solver", exc)

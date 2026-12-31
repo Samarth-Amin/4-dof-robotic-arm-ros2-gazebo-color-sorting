@@ -1,0 +1,187 @@
+{
+  "configuration": {
+    "L2": 0.225,
+    "P_loop": 2.8796,
+    "R_grasp": 0.1908,
+    "R_loop": 0.14,
+    "X_pad": 0.0795,
+    "Z_grasp_fallen": 0.08,
+    "Z_grasp_upright": 0.098,
+    "Z_pad": -0.012,
+    "Z_shoulder": 0.2581,
+    "belt_x": 0.2166,
+    "belt_y": -0.0,
+    "cam_x": 0.2166,
+    "cam_y": -0.0,
+    "cam_z": 0.72,
+    "fov_h": 0.7,
+    "j2_x": -0.0581,
+    "x0": 0.0258,
+    "y0": -0.0,
+    "y_front": 0.45,
+    "y_rear": -0.55
+  },
+  "conveyor_path_sample_count": 6667,
+  "joint_state_sample_count": 67043,
+  "limits": [
+    "Transport uses Gazebo DetachableJoint when enabled, not pure frictional Fin Ray contact.",
+    "Release confirmation does not yet independently verify 3D bucket occupancy.",
+    "Tracking errors are command-versus-joint-state differences, not measured motor torque."
+  ],
+  "max_absolute_tracking_error": {
+    "finger_left_joint": 0.01594105984743061,
+    "finger_right_joint": 0.015196397174992785,
+    "joint_1": 0.05591017678308319,
+    "joint_2": 0.06002011509352162,
+    "joint_3": 0.06006969432728809,
+    "joint_4": 0.011999328494001338
+  },
+  "motion_sample_count": 4833,
+  "part_results": [
+    {
+      "action": "SORT -> RED",
+      "color": "RED",
+      "id": 1,
+      "outcome": "RELEASE_CONFIRMED_AND_ARM_SETTLED",
+      "sim_time_s": 10.372,
+      "slot_idx": 0,
+      "state": "Upright",
+      "time_s": 64.92937285299999
+    },
+    {
+      "action": "SORT -> RED",
+      "color": "RED",
+      "id": 2,
+      "outcome": "RELEASE_CONFIRMED_AND_ARM_SETTLED",
+      "sim_time_s": 9.617999999999999,
+      "slot_idx": 1,
+      "state": "Upright",
+      "time_s": 54.98542487700003
+    },
+    {
+      "action": "SKIP (Random)",
+      "color": "YELLOW",
+      "id": 3,
+      "outcome": "CIRCULATED LOOP",
+      "state": "Upright",
+      "time_s": 0.0
+    },
+    {
+      "action": "SORT -> BLUE",
+      "color": "BLUE",
+      "id": 4,
+      "outcome": "RELEASE_CONFIRMED_AND_ARM_SETTLED",
+      "sim_time_s": 8.771999999999998,
+      "slot_idx": 0,
+      "state": "Upright",
+      "time_s": 43.92756823100001
+    },
+    {
+      "action": "SKIP (Random)",
+      "color": "PURPLE",
+      "id": 5,
+      "outcome": "CIRCULATED LOOP",
+      "state": "Upright",
+      "time_s": 0.0
+    },
+    {
+      "action": "SORT -> BLUE",
+      "color": "BLUE",
+      "id": 6,
+      "outcome": "RELEASE_CONFIRMED_AND_ARM_SETTLED",
+      "sim_time_s": 8.338000000000001,
+      "slot_idx": 1,
+      "state": "Upright",
+      "time_s": 42.45866337899997
+    },
+    {
+      "action": "SORT -> BLUE",
+      "color": "BLUE",
+      "id": 7,
+      "outcome": "RELEASE_CONFIRMED_AND_ARM_SETTLED",
+      "sim_time_s": 8.158000000000001,
+      "slot_idx": 2,
+      "state": "Upright",
+      "time_s": 39.93040802400003
+    },
+    {
+      "action": "SORT -> BLUE",
+      "color": "BLUE",
+      "id": 8,
+      "outcome": "RELEASE_CONFIRMED_AND_ARM_SETTLED",
+      "sim_time_s": 9.861999999999995,
+      "slot_idx": 3,
+      "state": "Upright",
+      "time_s": 48.18721250600004
+    },
+    {
+      "action": "SKIP (Random)",
+      "color": "ORANGE",
+      "id": 9,
+      "outcome": "CIRCULATED LOOP",
+      "state": "Upright",
+      "time_s": 0.0
+    },
+    {
+      "action": "SORT -> RED",
+      "color": "RED",
+      "id": 10,
+      "outcome": "RELEASE_CONFIRMED_AND_ARM_SETTLED",
+      "sim_time_s": 10.046000000000006,
+      "slot_idx": 2,
+      "state": "Upright",
+      "time_s": 51.83000608000009
+    },
+    {
+      "action": "SKIP (Random)",
+      "color": "CYAN",
+      "id": 11,
+      "outcome": "CIRCULATED LOOP",
+      "state": "Upright",
+      "time_s": 0.0
+    },
+    {
+      "action": "SORT -> RED",
+      "color": "RED",
+      "id": 12,
+      "outcome": "RELEASE_CONFIRMED_AND_ARM_SETTLED",
+      "sim_time_s": 9.396,
+      "slot_idx": 3,
+      "state": "Upright",
+      "time_s": 48.103260876000036
+    },
+    {
+      "action": "SORT -> RED",
+      "color": "RED",
+      "id": 13,
+      "outcome": "RELEASE_CONFIRMED_AND_ARM_SETTLED",
+      "sim_time_s": 10.073999999999998,
+      "slot_idx": 4,
+      "state": "Upright",
+      "time_s": 51.050843988999986
+    },
+    {
+      "action": "SKIP (Random)",
+      "color": "GREEN",
+      "id": 14,
+      "outcome": "CIRCULATED LOOP",
+      "state": "Upright",
+      "time_s": 0.0
+    },
+    {
+      "action": "SORT -> BLUE",
+      "color": "BLUE",
+      "id": 15,
+      "outcome": "RELEASE_CONFIRMED_AND_ARM_SETTLED",
+      "sim_time_s": 8.287999999999982,
+      "slot_idx": 4,
+      "state": "Upright",
+      "time_s": 38.38592962600001
+    }
+  ],
+  "phase_event_count": 309,
+  "run_id": "20261231_v020_run01",
+  "sim_elapsed_s": 134.632,
+  "status": "completed",
+  "wall_elapsed_s": 715.830211938
+}

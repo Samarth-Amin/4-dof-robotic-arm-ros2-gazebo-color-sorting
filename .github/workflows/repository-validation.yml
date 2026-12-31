@@ -28,6 +28,7 @@ jobs:
             src/jork_arm_description/scripts/pick_and_place_demo.py \
             src/jork_arm_description/scripts/check_project_consistency.py \
             tools/analyze_audit.py \
+            tools/compare_runs.py \
             sync_docs_and_plots.py
       - name: Check cross-file configuration consistency
         run: python src/jork_arm_description/scripts/check_project_consistency.py
