@@ -181,32 +181,38 @@
     </plugin>
     <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
       <joint_name>joint_1</joint_name>
-      <p_gain>200</p_gain><i_gain>0</i_gain><d_gain>28</d_gain>
+      <p_gain>300</p_gain><i_gain>0</i_gain><d_gain>6.0</d_gain>
+      <cmd_max>90.0</cmd_max><cmd_min>-90.0</cmd_min>
       <topic>/jork_arm/joint_1/cmd_pos</topic>
     </plugin>
     <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
       <joint_name>joint_2</joint_name>
-      <p_gain>240</p_gain><i_gain>0</i_gain><d_gain>32</d_gain>
+      <p_gain>1000</p_gain><i_gain>0</i_gain><d_gain>16.0</d_gain>
+      <cmd_max>90.0</cmd_max><cmd_min>-90.0</cmd_min>
       <topic>/jork_arm/joint_2/cmd_pos</topic>
     </plugin>
     <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
       <joint_name>joint_3</joint_name>
-      <p_gain>140</p_gain><i_gain>0</i_gain><d_gain>16</d_gain>
+      <p_gain>220</p_gain><i_gain>0</i_gain><d_gain>1.6</d_gain>
+      <cmd_max>50.0</cmd_max><cmd_min>-50.0</cmd_min>
       <topic>/jork_arm/joint_3/cmd_pos</topic>
     </plugin>
     <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
       <joint_name>joint_4</joint_name>
-      <p_gain>45</p_gain><i_gain>0</i_gain><d_gain>6</d_gain>
+      <p_gain>60</p_gain><i_gain>0</i_gain><d_gain>0.6</d_gain>
+      <cmd_max>25.0</cmd_max><cmd_min>-25.0</cmd_min>
       <topic>/jork_arm/joint_4/cmd_pos</topic>
     </plugin>
     <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
       <joint_name>finger_left_joint</joint_name>
       <p_gain>240</p_gain><i_gain>0</i_gain><d_gain>12</d_gain>
+      <cmd_max>70.0</cmd_max><cmd_min>-70.0</cmd_min>
       <topic>/jork_arm/finger_left/cmd_pos</topic>
     </plugin>
     <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
       <joint_name>finger_right_joint</joint_name>
       <p_gain>240</p_gain><i_gain>0</i_gain><d_gain>12</d_gain>
+      <cmd_max>70.0</cmd_max><cmd_min>-70.0</cmd_min>
       <topic>/jork_arm/finger_right/cmd_pos</topic>
     </plugin>
   </gazebo>
@@ -218,6 +224,7 @@
       <child_link>link</child_link>
       <attach_topic>/jork_arm/grasp/part_01/attach</attach_topic>
       <detach_topic>/jork_arm/grasp/part_01/detach</detach_topic>
+      <output_topic>/jork_arm/grasp/part_01/state</output_topic>
       <suppress_child_warning>true</suppress_child_warning>
     </plugin>
     <plugin filename="gz-sim-detachable-joint-system" name="gz::sim::systems::DetachableJoint">
@@ -226,6 +233,7 @@
       <child_link>link</child_link>
       <attach_topic>/jork_arm/grasp/part_02/attach</attach_topic>
       <detach_topic>/jork_arm/grasp/part_02/detach</detach_topic>
+      <output_topic>/jork_arm/grasp/part_02/state</output_topic>
       <suppress_child_warning>true</suppress_child_warning>
     </plugin>
     <plugin filename="gz-sim-detachable-joint-system" name="gz::sim::systems::DetachableJoint">
@@ -234,6 +242,7 @@
       <child_link>link</child_link>
       <attach_topic>/jork_arm/grasp/part_03/attach</attach_topic>
       <detach_topic>/jork_arm/grasp/part_03/detach</detach_topic>
+      <output_topic>/jork_arm/grasp/part_03/state</output_topic>
       <suppress_child_warning>true</suppress_child_warning>
     </plugin>
     <plugin filename="gz-sim-detachable-joint-system" name="gz::sim::systems::DetachableJoint">
@@ -242,6 +251,7 @@
       <child_link>link</child_link>
       <attach_topic>/jork_arm/grasp/part_04/attach</attach_topic>
       <detach_topic>/jork_arm/grasp/part_04/detach</detach_topic>
+      <output_topic>/jork_arm/grasp/part_04/state</output_topic>
       <suppress_child_warning>true</suppress_child_warning>
     </plugin>
     <plugin filename="gz-sim-detachable-joint-system" name="gz::sim::systems::DetachableJoint">
@@ -250,6 +260,7 @@
       <child_link>link</child_link>
       <attach_topic>/jork_arm/grasp/part_05/attach</attach_topic>
       <detach_topic>/jork_arm/grasp/part_05/detach</detach_topic>
+      <output_topic>/jork_arm/grasp/part_05/state</output_topic>
       <suppress_child_warning>true</suppress_child_warning>
     </plugin>
     <plugin filename="gz-sim-detachable-joint-system" name="gz::sim::systems::DetachableJoint">
@@ -258,6 +269,7 @@
       <child_link>link</child_link>
       <attach_topic>/jork_arm/grasp/part_06/attach</attach_topic>
       <detach_topic>/jork_arm/grasp/part_06/detach</detach_topic>
+      <output_topic>/jork_arm/grasp/part_06/state</output_topic>
       <suppress_child_warning>true</suppress_child_warning>
     </plugin>
     <plugin filename="gz-sim-detachable-joint-system" name="gz::sim::systems::DetachableJoint">
@@ -266,6 +278,7 @@
       <child_link>link</child_link>
       <attach_topic>/jork_arm/grasp/part_07/attach</attach_topic>
       <detach_topic>/jork_arm/grasp/part_07/detach</detach_topic>
+      <output_topic>/jork_arm/grasp/part_07/state</output_topic>
       <suppress_child_warning>true</suppress_child_warning>
     </plugin>
     <plugin filename="gz-sim-detachable-joint-system" name="gz::sim::systems::DetachableJoint">
@@ -274,6 +287,7 @@
       <child_link>link</child_link>
       <attach_topic>/jork_arm/grasp/part_08/attach</attach_topic>
       <detach_topic>/jork_arm/grasp/part_08/detach</detach_topic>
+      <output_topic>/jork_arm/grasp/part_08/state</output_topic>
       <suppress_child_warning>true</suppress_child_warning>
     </plugin>
     <plugin filename="gz-sim-detachable-joint-system" name="gz::sim::systems::DetachableJoint">
@@ -282,6 +296,7 @@
       <child_link>link</child_link>
       <attach_topic>/jork_arm/grasp/part_09/attach</attach_topic>
       <detach_topic>/jork_arm/grasp/part_09/detach</detach_topic>
+      <output_topic>/jork_arm/grasp/part_09/state</output_topic>
       <suppress_child_warning>true</suppress_child_warning>
     </plugin>
     <plugin filename="gz-sim-detachable-joint-system" name="gz::sim::systems::DetachableJoint">
@@ -290,6 +305,7 @@
       <child_link>link</child_link>
       <attach_topic>/jork_arm/grasp/part_10/attach</attach_topic>
       <detach_topic>/jork_arm/grasp/part_10/detach</detach_topic>
+      <output_topic>/jork_arm/grasp/part_10/state</output_topic>
       <suppress_child_warning>true</suppress_child_warning>
     </plugin>
     <plugin filename="gz-sim-detachable-joint-system" name="gz::sim::systems::DetachableJoint">
@@ -298,6 +314,7 @@
       <child_link>link</child_link>
       <attach_topic>/jork_arm/grasp/part_11/attach</attach_topic>
       <detach_topic>/jork_arm/grasp/part_11/detach</detach_topic>
+      <output_topic>/jork_arm/grasp/part_11/state</output_topic>
       <suppress_child_warning>true</suppress_child_warning>
     </plugin>
     <plugin filename="gz-sim-detachable-joint-system" name="gz::sim::systems::DetachableJoint">
@@ -306,6 +323,7 @@
       <child_link>link</child_link>
       <attach_topic>/jork_arm/grasp/part_12/attach</attach_topic>
       <detach_topic>/jork_arm/grasp/part_12/detach</detach_topic>
+      <output_topic>/jork_arm/grasp/part_12/state</output_topic>
       <suppress_child_warning>true</suppress_child_warning>
     </plugin>
     <plugin filename="gz-sim-detachable-joint-system" name="gz::sim::systems::DetachableJoint">
@@ -314,6 +332,7 @@
       <child_link>link</child_link>
       <attach_topic>/jork_arm/grasp/part_13/attach</attach_topic>
       <detach_topic>/jork_arm/grasp/part_13/detach</detach_topic>
+      <output_topic>/jork_arm/grasp/part_13/state</output_topic>
       <suppress_child_warning>true</suppress_child_warning>
     </plugin>
     <plugin filename="gz-sim-detachable-joint-system" name="gz::sim::systems::DetachableJoint">
@@ -322,6 +341,7 @@
       <child_link>link</child_link>
       <attach_topic>/jork_arm/grasp/part_14/attach</attach_topic>
       <detach_topic>/jork_arm/grasp/part_14/detach</detach_topic>
+      <output_topic>/jork_arm/grasp/part_14/state</output_topic>
       <suppress_child_warning>true</suppress_child_warning>
     </plugin>
     <plugin filename="gz-sim-detachable-joint-system" name="gz::sim::systems::DetachableJoint">
@@ -330,6 +350,7 @@
       <child_link>link</child_link>
       <attach_topic>/jork_arm/grasp/part_15/attach</attach_topic>
       <detach_topic>/jork_arm/grasp/part_15/detach</detach_topic>
+      <output_topic>/jork_arm/grasp/part_15/state</output_topic>
       <suppress_child_warning>true</suppress_child_warning>
     </plugin>
   </gazebo>

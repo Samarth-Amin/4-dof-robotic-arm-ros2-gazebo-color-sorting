@@ -14,3 +14,5 @@ video.mp4
 
 # Windows metadata files
 *:Zone.Identifier
+
+.pytest_cache/

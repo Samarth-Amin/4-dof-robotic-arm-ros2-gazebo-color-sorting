@@ -10,6 +10,7 @@ install(
 
 install(
   PROGRAMS
+    scripts/sorting_core.py
     scripts/pick_and_place_demo.py
     scripts/vision_sorting_cell.py
     scripts/check_project_consistency.py

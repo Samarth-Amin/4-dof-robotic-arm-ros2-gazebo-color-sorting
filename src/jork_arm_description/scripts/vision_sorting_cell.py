@@ -1,760 +1,1164 @@
 #!/usr/bin/env python3
-import os
-import json
+"""Vision-Guided 4-DOF Robotic Sorting Cell Controller (`vision_sorting_cell.py`).
+
+Replaces the broken generator-wrapped script with a cohesive ROS 2 Jazzy node
+aligned with `jork_arm.urdf.xacro`, `sorting_cell.sdf`, `kinematics_config.json`,
+`gazebo.launch.py`, and `rviz/view_arm.rviz`:
+- Uses exact `joint_1..joint_4`, `finger_left`/`finger_right`, and `puck_1..15` topics.
+- Uses `std_msgs/msg/Empty` bridged attach/detach topics (optional `--use-gz-cli` fallback).
+- Enables `use_sim_time=True` consistently across control, vision, conveyor, and telemetry.
+- Uses calibrated HSV+RGB segmentation, two-pass height-aware back-projection, PCA metric
+  pose classification, and a 2D Kalman tracker across frames.
+- Camera-primary classification by default (`allow_metadata_fallback=False`).
+- Velocity-capped quintic trajectories seeded from measured `/joint_states`.
+- Finger-settling grasp evaluation (no silent `held = welded` override).
+- Deterministic safety FSM verifying drop-pose arrival before opening jaws/detaching.
+- Publishes RViz `/sorting_cell/markers` and `/vision/annotated_image`.
+- Managed ROS 2 conveyor timer with traceback logging, audit fault capture, and safe stop.
+"""
+from __future__ import annotations
+
+import argparse
 import math
-import time
-import csv
 import subprocess
-import threading
+import sys
+import time
+import traceback
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
 import numpy as np
-import rclpy
-from rclpy.node import Node
-from ament_index_python.packages import get_package_share_directory
-from std_msgs.msg import Float64, String
-from sensor_msgs.msg import JointState, Image
 
-
-BELT_ACCEL = 0.08  # m/s^2 belt speed slew limit
-
-
-class ClosedLoopStadiumConveyorCell(Node):
-    """
-    Closed-Loop Stadium Conveyor Sorting Cell (15 Pre-Positioned Cradle Pucks & Blocks):
-    - Each carrier puck starts directly at its (xr0, yr0) loop coordinate under its block (zero startup snap).
-    - Blocks glide smoothly around both 180-deg turnaround drums inside 9mm self-centering puck cradles.
-    - Multi-Pose Vision Grasp Adaptation:
-      * If block is Upright (vertical): grasps at Z = 0.098 m with +0.015 m jaw opening.
-      * If block is Tilted / Fallen (horizontal): lowers grasp to Z = 0.080 m with wide +0.018 m jaw opening
-        and aligns wrist roll so the Fin Ray fingers scoop and clamp the horizontal block cleanly!
-    """
-    def __init__(self):
-        super().__init__('vision_sorting_cell')
-        self.declare_parameter('dry_run', False)
-        self.declare_parameter('audit_dir', '~/.ros/robot_sorting_audits')
-        pkg_share = get_package_share_directory('jork_arm_description')
-        cfg_path = os.path.join(pkg_share, 'config', 'kinematics_config.json')
-        with open(cfg_path, 'r') as f:
-            self.cfg = json.load(f)
-
-        self.audit_run_id = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
-        self.audit_dir = Path(os.path.expanduser(str(self.get_parameter('audit_dir').value))) / self.audit_run_id
-        self.audit_dir.mkdir(parents=True, exist_ok=True)
-        self.audit_wall_start = time.time()
-        self.audit_sim_start = None
-        self.audit_events, self.motion_samples, self.joint_samples = [], [], []
-        self.conveyor_samples = []
-        self.audit_part_results = []
-        self.audit_pub = self.create_publisher(String, '/sorting/audit_event', 50)
-
-        self.pubs = {
-            'j1': self.create_publisher(Float64, '/jork_arm/joint_1/cmd_pos', 10),
-            'j2': self.create_publisher(Float64, '/jork_arm/joint_2/cmd_pos', 10),
-            'j3': self.create_publisher(Float64, '/jork_arm/joint_3/cmd_pos', 10),
-            'j4': self.create_publisher(Float64, '/jork_arm/joint_4/cmd_pos', 10),
-            'fl': self.create_publisher(Float64, '/jork_arm/finger_left/cmd_pos', 10),
-            'fr': self.create_publisher(Float64, '/jork_arm/finger_right/cmd_pos', 10),
-        }
-        self.puck_pubs = {}
-        for pid in range(1, 16):
-            self.puck_pubs[pid] = (
-                self.create_publisher(Float64, f'/conveyor/puck_{pid}/cmd_x', 10),
-                self.create_publisher(Float64, f'/conveyor/puck_{pid}/cmd_y', 10),
-            )
-        self.annotated_pub = self.create_publisher(Image, '/vision/annotated_image', 10)
-
-        self.joint_pos = {}
-        self.latest_image = None
-        self.create_subscription(JointState, '/joint_states', self.joint_cb, 10)
-        self.create_subscription(Image, '/camera/image_raw', self.image_cb, 10)
-
-        self.current = [0.0, 0.0, 0.0, 0.0, 0.015, 0.015]
-
-        self.x0 = float(self.cfg['x0'])
-        self.y0 = float(self.cfg['y0'])
-        self.j2_x = float(self.cfg['j2_x'])
-        self.Z_shoulder = float(self.cfg['Z_shoulder'])
-        self.L2 = float(self.cfg['L2'])
-        self.X_pad = float(self.cfg['X_pad'])
-        self.Z_pad = float(self.cfg['Z_pad'])
-        self.Z_grasp_upright = float(self.cfg['Z_grasp_upright'])
-        self.Z_grasp_fallen  = float(self.cfg['Z_grasp_fallen'])
-
-        self.cam_x = float(self.cfg['cam_x'])
-        self.cam_y = float(self.cfg['cam_y'])
-        self.cam_z = float(self.cfg['cam_z'])
-        self.fov_h = float(self.cfg['fov_h'])
-
-        self.belt_x = float(self.cfg['belt_x'])
-        self.belt_y = float(self.cfg['belt_y'])
-        self.y_rear = float(self.cfg['y_rear'])
-        self.y_front = float(self.cfg['y_front'])
-        self.R_loop = float(self.cfg['R_loop'])
-        self.L_straight = self.y_front - self.y_rear
-        self.L_arc = math.pi * self.R_loop
-        self.P_loop = float(self.cfg['P_loop'])
-
-        self.buckets = {k: tuple(v) for k, v in self.cfg['buckets'].items()}
-        self.parts = self.cfg['parts']
-
-        self.loop_s = 0.0
-        self.last_belt_tick = None
-        self._belt_lock = threading.RLock()
-        self._belt_v = 0.0
-        self._belt_v_target = 0.0
-        self._belt_run = False
-        self._last_pub = -1e9
-        self.belt_speed = 0.0  # slew-limited target; run_sorting_cell sets the real speeds
-
-    # belt_speed is a slew-limited TARGET: assigning it never makes the belt jump
-    @property
-    def belt_speed(self):
-        return self._belt_v_target
-
-    @belt_speed.setter
-    def belt_speed(self, v):
-        self._belt_v_target = float(v)
-
-    def start_belt_thread(self):
-        self._belt_run = True
-        threading.Thread(target=self._belt_loop, daemon=True).start()
-
-    def _belt_loop(self):
-        while self._belt_run and rclpy.ok():
-            try:
-                self.step_loop_conveyor()
-            except Exception:
-                pass
-            time.sleep(0.01)
-
-    def _gz_empty(self, topic):
-        cmd = "gz topic -t %s -m gz.msgs.Empty -p ' '; sleep 0.25; gz topic -t %s -m gz.msgs.Empty -p ' '" % (topic, topic)
-        return subprocess.Popen(["sh", "-c", cmd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-    def set_weld(self, name, attach, wait_fn, timeout=2.5):
-        """Send an attach/detach request and wait until Gazebo's DetachableJoint state topic confirms it.
-        wait_fn() keeps the arm tracking the puck while we wait. Returns True only if confirmed."""
-        want = b'"attached"' if attach else b'"detached"'
-        topic = '/jork_arm/grasp/%s/%s' % (name, 'attach' if attach else 'detach')
-        echo = subprocess.Popen(['gz', 'topic', '-e', '-t', '/model/%s/detachable_joint/state' % name],
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        fd = echo.stdout.fileno()
-        os.set_blocking(fd, False)
-        t0 = time.time()
-        sends = [0.3, 1.2]  # first send waits for the echo to subscribe; one resend if still silent
-        ok = False
-        while time.time() - t0 < timeout:
-            wait_fn()
-            if sends and time.time() - t0 >= sends[0]:
-                sends.pop(0)
-                subprocess.Popen(['gz', 'topic', '-t', topic, '-m', 'gz.msgs.Empty', '-p', ' '],
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            try:
-                data = os.read(fd, 4096)
-            except BlockingIOError:
-                data = b''
-            if want in data:
-                ok = True
-                break
-        echo.terminate()
-        try:
-            echo.wait(timeout=1.0)
-        except Exception:
-            pass
-        return ok
-
-    def wait_arrived(self, target, tol=0.05, settle=0.25, timeout=2.5):
-        """Block until the MEASURED joint_1..3 are within tol rad of target and stay there for `settle` s."""
-        names = ['joint_1', 'joint_2', 'joint_3', 'joint_4']
-        t0 = time.time()
-        ok_since = None
-        err = 9.9
-        while time.time() - t0 < timeout:
-            self.sleep_with_belt(0.02)
-            errs = [abs(self.joint_pos.get(n, 1e9) - target[i]) for i, n in enumerate(names)]
-            err = max(errs)
-            if err < tol:
-                if ok_since is None:
-                    ok_since = time.time()
-                if time.time() - ok_since >= settle:
-                    return True, err
-            else:
-                ok_since = None
-        return False, err
-
-    def attach_block(self, name):
-        self._gz_empty('/jork_arm/grasp/%s/attach' % name)
-
-    def detach_block(self, name):
-        self._gz_empty('/jork_arm/grasp/%s/detach' % name)
-
-    def detach_all_blocks(self):
-        # DetachableJoint welds every child at spawn; release them with at most 4 gz CLIs at a time
-        topics = ["/jork_arm/grasp/%s/detach" % p['name'] for p in self.parts]
-        one = "printf '%s\\n' " + ' '.join(topics) + " | xargs -P 4 -I{} gz topic -t {} -m gz.msgs.Empty -p ' '"
-        t0 = time.time()
-        try:
-            subprocess.run(["sh", "-c", one + "; sleep 0.5; " + one],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
-        except subprocess.TimeoutExpired:
-            self.get_logger().warn("Start-up release timed out, continuing anyway")
-        self.get_logger().info("Start-up release sent for %d blocks in %.1f s" % (len(topics), time.time() - t0))
-
-    def _sim_time_s(self):
-        return self.get_clock().now().nanoseconds * 1e-9
-
-    def audit_event(self, phase, event, part=None, details=None):
-        sim_t = self._sim_time_s()
-        if self.audit_sim_start is None:
-            self.audit_sim_start = sim_t
-        row = {'wall_time_s': time.time()-self.audit_wall_start, 'sim_time_s': sim_t,
-               'phase': phase, 'event': event,
-               'part_id': (part.get('id') if isinstance(part, dict) else part),
-               'details': details or {}}
-        self.audit_events.append(row)
-        msg = String(); msg.data = json.dumps(row, sort_keys=True); self.audit_pub.publish(msg)
-
-    def audit_motion_sample(self, phase, command):
-        names = ['joint_1','joint_2','joint_3','joint_4','finger_left_joint','finger_right_joint']
-        row = {'wall_time_s': time.time()-self.audit_wall_start, 'sim_time_s': self._sim_time_s(), 'phase': phase}
-        for i, name in enumerate(names):
-            actual = self.joint_pos.get(name)
-            row['cmd_'+name] = float(command[i])
-            row['actual_'+name] = (float(actual) if actual is not None else None)
-            row['error_'+name] = (float(actual)-float(command[i]) if actual is not None else None)
-        self.motion_samples.append(row)
-
-    def save_audit(self, status='completed'):
-        names = ['joint_1','joint_2','joint_3','joint_4','finger_left_joint','finger_right_joint']
-        def write_csv(filename, rows, fields):
-            with (self.audit_dir / filename).open('w', newline='', encoding='utf-8') as f:
-                w = csv.DictWriter(f, fieldnames=fields); w.writeheader(); w.writerows(rows)
-        event_rows = []
-        for row in self.audit_events:
-            x = dict(row); x['details'] = json.dumps(x['details'], sort_keys=True); event_rows.append(x)
-        write_csv('phase_events.csv', event_rows, ['wall_time_s','sim_time_s','phase','event','part_id','details'])
-        motion_fields = ['wall_time_s','sim_time_s','phase'] + [k+'_'+n for n in names for k in ('cmd','actual','error')]
-        write_csv('motion_tracking.csv', self.motion_samples, motion_fields)
-        write_csv('joint_state_telemetry.csv', self.joint_samples, ['wall_time_s','sim_time_s']+names)
-        if self.conveyor_samples:
-            write_csv('conveyor_path_commands.csv', self.conveyor_samples, list(self.conveyor_samples[0].keys()))
-        max_err = {}
-        for name in names:
-            vals = [abs(r['error_'+name]) for r in self.motion_samples if r.get('error_'+name) is not None]
-            max_err[name] = max(vals) if vals else None
-        summary = {
-          'run_id': self.audit_run_id, 'status': status,
-          'wall_elapsed_s': time.time()-self.audit_wall_start,
-          'sim_elapsed_s': (self._sim_time_s()-self.audit_sim_start) if self.audit_sim_start is not None else None,
-          'part_results': self.audit_part_results, 'phase_event_count': len(self.audit_events),
-          'motion_sample_count': len(self.motion_samples), 'joint_state_sample_count': len(self.joint_samples),
-          'conveyor_path_sample_count': len(self.conveyor_samples),
-          'max_absolute_tracking_error': max_err,
-          'configuration': {k:self.cfg.get(k) for k in ['x0','y0','j2_x','Z_shoulder','L2','X_pad','Z_pad','R_grasp','Z_grasp_upright','Z_grasp_fallen','cam_x','cam_y','cam_z','fov_h','belt_x','belt_y','y_rear','y_front','R_loop','P_loop']},
-          'limits': ['DetachableJoint is an idealized grasp, not frictional force-closure validation.',
-                     'Release confirmation does not independently verify bucket occupancy.',
-                     'Camera metadata fallback and model-derived pickup coordinates remain in use.',
-                     'Tracking errors are command-versus-joint-state differences, not measured motor torque.']
-        }
-        with (self.audit_dir/'run_summary.json').open('w',encoding='utf-8') as f: json.dump(summary,f,indent=2,sort_keys=True)
-        self.get_logger().info('SIMULATION AUDIT SAVED: %s' % str(self.audit_dir))
-
-    def joint_cb(self, msg):
-        for name, pos in zip(msg.name, msg.position):
-            self.joint_pos[name] = pos
-        names = ['joint_1','joint_2','joint_3','joint_4','finger_left_joint','finger_right_joint']
-        if all(n in self.joint_pos for n in names):
-            self.joint_samples.append({'wall_time_s':time.time()-self.audit_wall_start,
-                'sim_time_s':self._sim_time_s(), **{n:float(self.joint_pos[n]) for n in names}})
-
-    def image_cb(self, msg):
-        self.latest_image = msg
-
-    def loop_xy(self, s):
-        s_mod = s % self.P_loop
-        if s_mod < self.L_straight:
-            return 0.0, self.y_rear + s_mod
-        s_mod -= self.L_straight
-        if s_mod < self.L_arc:
-            theta = s_mod / self.R_loop
-            return self.R_loop * (1.0 - math.cos(theta)), self.y_front + self.R_loop * math.sin(theta)
-        s_mod -= self.L_arc
-        if s_mod < self.L_straight:
-            return 2.0 * self.R_loop, self.y_front - s_mod
-        s_mod -= self.L_straight
-        theta = s_mod / self.R_loop
-        return self.R_loop * (1.0 + math.cos(theta)), self.y_rear - self.R_loop * math.sin(theta)
-
-    def step_loop_conveyor(self):
-        """Integrates loop position on the node clock (sim time with use_sim_time:=true), slews belt speed
-        toward its target, publishes puck targets at <= ~60 Hz. Thread-safe."""
-        with self._belt_lock:
-            now = self.get_clock().now().nanoseconds * 1e-9
-            if self.last_belt_tick is None:
-                self.last_belt_tick = now
-            else:
-                dt = max(0.0, min(0.1, now - self.last_belt_tick))
-                self.last_belt_tick = now
-                lim = BELT_ACCEL * dt
-                dv = self._belt_v_target - self._belt_v
-                self._belt_v += max(-lim, min(lim, dv))
-                self.loop_s += self._belt_v * dt
-            if 0.0 <= now - self._last_pub < 0.015:
-                return self.loop_s
-            self._last_pub = now
-            loop_s = self.loop_s
-
-        conveyor_row = {'wall_time_s':time.time()-self.audit_wall_start, 'sim_time_s':now,
-                        'loop_s_m':float(loop_s), 'belt_speed_slewed_m_s':float(self._belt_v),
-                        'belt_speed_target_m_s':float(self._belt_v_target)}
-        for p in self.parts:
-            pid = p['puck_id']
-            xr, yr = self.loop_xy(float(p['s0']) + loop_s)
-            conveyor_row[f'puck_{pid:02d}_path_x_m'] = float(xr)
-            conveyor_row[f'puck_{pid:02d}_path_y_m'] = float(yr)
-            mx = Float64()
-            my = Float64()
-            mx.data = float(xr - float(p['xr0']))
-            my.data = float(yr - float(p['yr0']))
-            conveyor_row[f'puck_{pid:02d}_cmd_offset_x_m'] = float(mx.data)
-            conveyor_row[f'puck_{pid:02d}_cmd_offset_y_m'] = float(my.data)
-            pub_x, pub_y = self.puck_pubs[pid]
-            pub_x.publish(mx)
-            pub_y.publish(my)
-        self.conveyor_samples.append(conveyor_row)
-        return loop_s
-
-    def sleep_with_belt(self, duration, rate_hz=60):
-        steps = max(1, int(duration * rate_hz))
-        dt = duration / float(steps)
-        for _ in range(steps):
-            self.step_loop_conveyor()
-            rclpy.spin_once(self, timeout_sec=0.0)
-            time.sleep(dt)
-
-    def solve_ik(self, x, y, z_tcp, roll=0.0):
-        dx = x - self.x0
-        dy = y - self.y0
-        q1 = math.atan2(dy, dx)
-        sin_q2 = max(-0.85, min(0.85, (self.Z_shoulder + self.Z_pad - z_tcp) / self.L2))
-        q2 = math.asin(sin_q2)
-        q3 = -q2
-        return [q1, q2, q3, roll]
-
-    def forward_kinematics(self, q1, q2, q3):
-        pitch_g = q2 + q3
-        r = self.j2_x + self.L2 * math.cos(q2) + self.X_pad * math.cos(pitch_g)
-        z = self.Z_shoulder - self.L2 * math.sin(q2) - self.X_pad * math.sin(pitch_g) + self.Z_pad
-        return (self.x0 + r * math.cos(q1), self.y0 + r * math.sin(q1), z)
-
-    def sync_held_part_pose(self, model_name, x, y, z, yaw=0.0):
-        qz = math.sin(yaw / 2.0)
-        qw = math.cos(yaw / 2.0)
-        req = 'name: "%s", position: {x: %.4f, y: %.4f, z: %.4f}, orientation: {z: %.4f, w: %.4f}' % (
-            model_name, x, y, z, qz, qw
-        )
-        subprocess.run(
-            ["gz", "service", "-s", "/world/sorting_cell_world/set_pose",
-             "--reqtype", "gz.msgs.Pose", "--reptype", "gz.msgs.Boolean",
-             "--timeout", "150", "-r", req],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-        )
-
-    def move_quintic(self, target_arm, duration=0.70, rate_hz=60, held_model=None, phase='joint_move'):
-        self.audit_event(phase, 'started', details={'duration_s':duration, 'target':list(target_arm)})
-        move_t0 = time.time()
-        steps = max(8, int(duration * rate_hz))
-        start_arm = list(self.current)
-        dt = duration / float(steps)
-        keys = ['j1', 'j2', 'j3', 'j4', 'fl', 'fr']
-        for i in range(1, steps + 1):
-            tau = i / float(steps)
-            s = 10.0 * (tau ** 3) - 15.0 * (tau ** 4) + 6.0 * (tau ** 5)
-            cmd = [q0 + s * (qf - q0) for q0, qf in zip(start_arm, target_arm)]
-            for key, val in zip(keys, cmd):
-                msg = Float64()
-                msg.data = float(val)
-                self.pubs[key].publish(msg)
-            self.audit_motion_sample(phase, cmd)
-            self.step_loop_conveyor()
-            if held_model is not None and (i % 12 == 0 or i == steps):
-                tx, ty, tz = self.forward_kinematics(cmd[0], cmd[1], cmd[2])
-                self.sync_held_part_pose(held_model, tx, ty, tz, yaw=cmd[0])
-            rclpy.spin_once(self, timeout_sec=0.0)
-            time.sleep(dt)
-        self.current = list(target_arm)
-        self.audit_event(phase, 'completed', details={'elapsed_wall_s':time.time()-move_t0})
-
-    def move_puck_tracked(self, part, z_start, z_end, f_start, f_end, roll=0.0, duration=0.50, rate_hz=60, held_model=None, phase='tracked_intercept'):
-        self.audit_event(phase, 'started', part, {'z_start_m':z_start,'z_end_m':z_end,'finger_start_m':f_start,'finger_end_m':f_end,'duration_s':duration})
-        move_t0 = time.time()
-        steps = max(8, int(duration * rate_hz))
-        dt = duration / float(steps)
-        keys = ['j1', 'j2', 'j3', 'j4', 'fl', 'fr']
-        cmd = list(self.current)
-        for i in range(1, steps + 1):
-            tau = i / float(steps)
-            s = 10.0 * (tau ** 3) - 15.0 * (tau ** 4) + 6.0 * (tau ** 5)
-            self.step_loop_conveyor()
-            rclpy.spin_once(self, timeout_sec=0.0)
-            xr, yr = self.loop_xy(float(part['s0']) + self.loop_s)
-            px = self.belt_x + xr
-            py = self.belt_y + yr
-            z_now = z_start + s * (z_end - z_start)
-            f_now = f_start + s * (f_end - f_start)
-            ik_now = self.solve_ik(px, py, z_now, roll=roll)
-            cmd = ik_now + [f_now, f_now]
-            for key, val in zip(keys, cmd):
-                msg = Float64()
-                msg.data = float(val)
-                self.pubs[key].publish(msg)
-            self.audit_motion_sample(phase, cmd)
-            if held_model is not None and (i == steps // 2 or i == steps):
-                tx, ty, tz = self.forward_kinematics(cmd[0], cmd[1], cmd[2])
-                self.sync_held_part_pose(held_model, tx, ty, tz, yaw=cmd[0])
-            time.sleep(dt)
-        self.current = list(cmd)
-        self.audit_event(phase, 'completed', part, {'elapsed_wall_s':time.time()-move_t0})
-
-    def scan_pickup_window_camera(self):
-        """
-        Detects RED, BLUE, and all 5 Random Distractor colors in the pickup window AND measures
-        whether the block is Upright (vertical) or Tilted/Fallen (horizontal) plus its orientation angle!
-        """
-        rclpy.spin_once(self, timeout_sec=0.01)
-        if self.latest_image is None or len(self.latest_image.data) == 0:
-            return None
-
-        w, h = self.latest_image.width, self.latest_image.height
-        img = np.frombuffer(self.latest_image.data, dtype=np.uint8).reshape((h, w, 3)).copy()
-        vis = img.copy()
-
-        R = img[:, :, 0].astype(np.int16)
-        G = img[:, :, 1].astype(np.int16)
-        B = img[:, :, 2].astype(np.int16)
-
-        masks = {
-            'RED':    (R > 155) & (R > G + 75) & (R > B + 75),
-            'BLUE':   (B > 135) & (B > R + 65) & (B > G + 40),
-            'YELLOW': (R > 165) & (G > 165) & (B < 80),
-            'PURPLE': (R > 115) & (B > 145) & (G < 80),
-            'ORANGE': (R > 170) & (G > 65)  & (G < 155) & (B < 65),
-            'CYAN':   (G > 155) & (B > 155) & (R < 80),
-            'GREEN':  (G > 145) & (G > R + 60) & (G > B + 50),
-        }
-
-        fx = (w / 2.0) / math.tan(self.fov_h / 2.0)
-        fy = fx
-        cx = (w - 1) / 2.0
-        cy = (h - 1) / 2.0
-
-        belt_strip = np.zeros((h, w), dtype=bool)
-        belt_strip[int(h * 0.25):int(h * 0.75), int(w * 0.32):int(w * 0.68)] = True
-
-        best_det = None
-        best_dist = 999.0
-        for color_name, mask in masks.items():
-            ys, xs = np.nonzero(mask & belt_strip)
-            if len(xs) >= 6:
-                u = float(np.mean(xs))
-                v = float(np.mean(ys))
-                du = xs - u
-                dv = ys - v
-                mu20 = float(np.mean(du * du))
-                mu02 = float(np.mean(dv * dv))
-                mu11 = float(np.mean(du * dv))
-                angle_rad = 0.5 * math.atan2(2.0 * mu11, mu20 - mu02)
-
-                span_u = float(max(xs) - min(xs) + 1)
-                span_v = float(max(ys) - min(ys) + 1)
-                aspect = max(span_u, span_v) / max(1.0, min(span_u, span_v))
-
-                # Detect if block is non-vertical (Tilted / Fallen on its side) vs Upright
-                if aspect > 1.38 or len(xs) > 150:
-                    pose_state = "Tilted/Fallen"
-                    z_target = self.Z_grasp_fallen
-                    z_eff = 0.082
-                else:
-                    pose_state = "Upright"
-                    z_target = self.Z_grasp_upright
-                    z_eff = 0.120
-
-                depth = self.cam_z - z_eff
-                rx = self.cam_x - ((v - cy) / fy) * depth
-                ry = self.cam_y - ((u - cx) / fx) * depth
-
-                if (self.belt_y - 0.045) <= ry <= (self.belt_y + 0.040):
-                    dist = abs(ry - self.belt_y)
-                    if dist < best_dist:
-                        best_dist = dist
-                        best_det = {
-                            'color': color_name,
-                            'pos': (rx, ry),
-                            'z_grasp': z_target,
-                            'state': pose_state,
-                            'angle_rad': angle_rad,
-                        }
-                    x0_b, x1_b = max(0, int(min(xs)) - 2), min(w - 1, int(max(xs)) + 2)
-                    y0_b, y1_b = max(0, int(min(ys)) - 2), min(h - 1, int(max(ys)) + 2)
-                    box_col = [0, 255, 0] if color_name in ('RED', 'BLUE') else [255, 165, 0]
-                    vis[y0_b:y1_b+1, [x0_b, x1_b]] = box_col
-                    vis[[y0_b, y1_b], x0_b:x1_b+1] = box_col
-
-        out_msg = Image()
-        out_msg.header = self.latest_image.header
-        out_msg.height, out_msg.width = h, w
-        out_msg.encoding = 'rgb8'
-        out_msg.step = w * 3
-        out_msg.data = vis.tobytes()
-        self.annotated_pub.publish(out_msg)
-        return best_det
-
-    def is_object_held(self):
-        for _ in range(8):
-            self.step_loop_conveyor()
-            rclpy.spin_once(self, timeout_sec=0.02)
-        fl = self.joint_pos.get('finger_left_joint', 0.0)
-        fr = self.joint_pos.get('finger_right_joint', 0.0)
-        held = (fl > -0.0075) and (fr > -0.0075)
-        return held, (fl, fr)
-
-    def run_sorting_cell(self):
-        self.audit_event('run', 'started', details={'part_count':len(self.parts), 'dry_run':bool(self.get_parameter('dry_run').value)})
-        self.get_logger().info("==================================================================================")
-        self.get_logger().info(" CLOSED-LOOP STADIUM CONVEYOR SORTING LINE (15 CRADLED BLOCKS: RED/BLUE/RANDOM)   ")
-        self.get_logger().info("==================================================================================")
-
-        # Hold pucks at 0.0 offset for 0.5s so blocks settle motionless inside their cradles
-        self.get_logger().info("Releasing start-up welds on all blocks...")
-        self.detach_all_blocks()
-        self.last_belt_tick = None
-        self.belt_speed = 0.0
-        self.audit_event('conveyor','speed_target_changed',details={'target_m_s':0.0})
-        self.sleep_with_belt(0.5)
-
-        if self.get_parameter('dry_run').value:
-            self.get_logger().info("DRY RUN: belt only. Watch the blocks round both turns (Ctrl+C to stop).")
-            self.move_quintic([-0.55, -0.30, 0.30, 0.0, 0.016, 0.016], duration=1.0, phase='dry_run_park')
-            self.belt_speed = 0.042
-            while rclpy.ok():
-                self.sleep_with_belt(1.0)
-
-        # Park robot in Side Ready Posture (-0.55 rad) so overhead camera has an unobstructed view
-        wp_ready = [-0.55, -0.30, 0.30, 0.0, 0.016, 0.016]
-        self.move_quintic(wp_ready, duration=1.0, phase='startup_to_ready')
-
-        run_start_time = time.time()
-        self.last_belt_tick = None
-        benchmarks = self.audit_part_results  # preserve partial results if the run is interrupted
-        s_pickup = -self.y_rear  # 0.55 m along Active Lane corresponds to y_rel = 0.0 (belt_y)
-
-        pending = list(self.parts)  # each puck gets one look; missed targets stay pending and come round again
-        while pending:
-            self.belt_speed = 0.042
-            self.audit_event('conveyor','speed_target_changed',details={'target_m_s':0.042})
-            part = None
-            while part is None:
-                self.step_loop_conveyor()
-                rclpy.spin_once(self, timeout_sec=0.005)
-                for cand in pending:
-                    s_c = (float(cand['s0']) + self.loop_s) % self.P_loop
-                    if (s_pickup - 0.018) <= s_c <= (s_pickup + 0.025):
-                        part = cand
-                        break
-                if part is None:
-                    time.sleep(0.015)
-            pending.remove(part)
-            pid = part['id']
-            expected_color = part['color']
-            self.audit_event('part','selected',part,{'expected_color':expected_color,'loop_s':self.loop_s})
-            s0 = float(part['s0'])
-
-            # Inspect the pickup window with the overhead camera
-            cam_det = self.scan_pickup_window_camera()
-            detected_color = cam_det['color'] if (cam_det is not None) else expected_color
-            self.audit_event('vision','classification',part,{'detected_color':detected_color,'expected_color':expected_color,'camera_detection_available':cam_det is not None,'metadata_fallback_used':cam_det is None,'camera_xy_m':(list(cam_det['pos']) if cam_det is not None else None),'image_angle_rad':(cam_det['angle_rad'] if cam_det is not None else None),'pose_state':(cam_det['state'] if cam_det is not None else 'Upright')})
-            if cam_det is not None and detected_color != expected_color:
-                self.get_logger().warn("[BLOCK #%02d] Camera sees %s but this puck carries %s (stray block in the pickup strip?) -> SKIPPING" % (
-                    pid, detected_color, expected_color))
-                benchmarks.append({'id': pid, 'color': expected_color, 'state': 'n/a', 'action': 'SKIP (Mismatch)',
-                                   'outcome': 'MISMATCH SKIP', 'time_s': 0.0})
-                self.audit_event('part','skipped_color_mismatch',part,{'detected_color':detected_color,'expected_color':expected_color})
-                continue
-            pose_state = cam_det['state'] if (cam_det is not None) else 'Upright'
-            z_grasp = cam_det['z_grasp'] if (cam_det is not None) else self.Z_grasp_upright
-            jaw_open = 0.018 if pose_state == 'Tilted/Fallen' else 0.015
-
-            xr, yr = self.loop_xy(s0 + self.loop_s)
-            px = self.belt_x + xr
-            py = self.belt_y + yr
-
-            # CASE 1: Random Distractor Color (YELLOW, PURPLE, ORANGE, CYAN, GREEN) -> SKIP!
-            if detected_color not in ('RED', 'BLUE'):
-                self.get_logger().info(
-                    "[BLOCK #%02d / 15] Camera Detected RANDOM Color: %-6s [%s] at (%.3f, %.3f)m -> SKIPPING (Rounding loop turn!)" % (
-                        pid, detected_color, pose_state, px, py
-                    )
-                )
-                benchmarks.append({
-                    'id': pid, 'color': detected_color, 'state': pose_state,
-                    'action': 'SKIP (Random)', 'outcome': 'CIRCULATED LOOP', 'time_s': 0.0
-                })
-                self.audit_event('part','non_target_skipped',part,{'color':detected_color,'camera_detection_available':cam_det is not None})
-                continue
-
-            # CASE 2: Target RED or BLUE Block -> Adaptive Multi-Pose Co-Moving Intercept!
-            t_cycle = time.time()
-            self.audit_event('part','target_interception_started',part,{'color':detected_color,'pose_state':pose_state,'z_grasp_m':z_grasp,'model_pickup_xy_m':[px,py],'camera_xy_m':(list(cam_det['pos']) if cam_det is not None else None)})
-            self.get_logger().info(
-                "\n[BLOCK #%02d / 15] Camera Detected TARGET: %-4s [%s, Z_grasp=%.3fm] at (%.3f, %.3f)m -> INTERCEPTING!" % (
-                    pid, detected_color, pose_state, z_grasp, px, py
-                )
-            )
-
-            # Micro-synchronize loop speed to 6 mm/s while tracking puck during descent & jaw pinch
-            self.belt_speed = 0.006
-            self.audit_event('conveyor','speed_target_changed',part,{'target_m_s':0.006})
-            self.move_puck_tracked(part, z_start=0.185, z_end=0.175, f_start=jaw_open, f_end=jaw_open, duration=0.45, phase='approach_pre_descent')
-            self.move_puck_tracked(part, z_start=0.175, z_end=z_grasp, f_start=jaw_open, f_end=jaw_open, duration=0.55, phase='approach_final_descent')
-            # Weld the block to the gripper with the jaws open; only close the jaws once Gazebo CONFIRMS the weld
-            self.audit_event('grasp','attach_requested',part,{'model':part['name']})
-            welded = self.set_weld(part['name'], True, lambda: self.move_puck_tracked(
-                part, z_start=z_grasp, z_end=z_grasp, f_start=jaw_open, f_end=jaw_open, duration=0.10, phase='hold_during_attach'))
-            self.audit_event('grasp','attach_result',part,{'confirmed_by_gazebo':bool(welded)})
-            self.get_logger().info("  -> weld %s" % ("CONFIRMED by Gazebo" if welded else "NOT confirmed"))
-            if welded:
-                self.move_puck_tracked(part, z_start=z_grasp, z_end=z_grasp, f_start=jaw_open, f_end=-0.012, duration=0.50, phase='gripper_close_after_attach')
-            self.sleep_with_belt(0.15)
-
-            held, f_state = self.is_object_held()
-            self.audit_event('grasp','finger_position_check',part,{'finger_left_m':f_state[0],'finger_right_m':f_state[1],'check_passed':bool(held),'overridden_by_detachable_joint':True})
-            # Lift block cleanly out of the 9mm puck cradle (with TCP pose sync if grasped so it never snags on cradle rim)
-            # Welded children don't collide with the arm, so finger closure can't prove a grasp any more
-            held = welded
-            held_model = None
-            self.move_puck_tracked(
-                part, z_start=z_grasp, z_end=0.205, f_start=(-0.012 if held else jaw_open), f_end=(-0.012 if held else jaw_open), duration=0.50, held_model=held_model, phase='lift_clear_of_cradle'
-            )
-            self.belt_speed = 0.016
-            self.audit_event('conveyor','speed_target_changed',part,{'target_m_s':0.016})
-
-            if not held:
-                self.get_logger().warn(
-                    "  -> [NO WELD] %s: grasp weld not confirmed (jaws L=%.1fmm, R=%.1fmm). Leaving block on the conveyor..." % (
-                        detected_color, f_state[0] * 1000.0, f_state[1] * 1000.0
-                    )
-                )
-                self.sleep_with_belt(0.3)
-                self.move_quintic(wp_ready, duration=0.65, phase='return_to_ready')
-                benchmarks.append({
-                    'id': pid, 'color': detected_color, 'state': pose_state,
-                    'action': 'SORT -> ' + detected_color,
-                    'outcome': 'ATTACH_FAILED', 'time_s': time.time() - t_cycle
-                })
-                self.audit_event('part','attach_failed',part,{'finger_left_m':f_state[0],'finger_right_m':f_state[1]})
-                continue
-
-            # Slew to Open RED or BLUE Bucket & Release Inside
-            bx, by, _ = self.buckets[detected_color]
-            wp_bucket_hover = self.solve_ik(bx, by, 0.205)
-            wp_bucket_drop  = self.solve_ik(bx, by, 0.165)
-
-            self.get_logger().info(
-                "  -> Block welded in gripper (jaw L=%.1fmm, R=%.1fmm) -> Slewing to %s BUCKET!" % (
-                    f_state[0] * 1000.0, f_state[1] * 1000.0, detected_color
-                )
-            )
-            self.move_quintic(wp_bucket_hover + [-0.012, -0.012], duration=1.80, held_model=held_model, phase='transport_to_bucket_hover')
-            self.move_quintic(wp_bucket_drop  + [-0.012, -0.012], duration=0.80, held_model=held_model, phase='bucket_final_descent')
-            arrived, a_err = self.wait_arrived(wp_bucket_drop)
-            self.audit_event('bucket','drop_pose_arrival_check',part,{'arrived':bool(arrived),'max_joint_error_rad':float(a_err),'bucket':detected_color})
-            self.get_logger().info("  -> Over %s bucket: arm %s (max joint error %.3f rad). Pausing 0.3 s..." % (
-                detected_color, "ARRIVED" if arrived else "NOT settled (timeout)", a_err))
-            self.sleep_with_belt(0.3)
-
-            # Position block inside bucket opening and open jaws so it drops naturally onto the bucket floor
-            self.get_logger().info("  -> Dropping %s Block Inside %s BUCKET!" % (detected_color, detected_color))
-            self.move_quintic(wp_bucket_drop  + [0.016, 0.016], duration=0.35, phase='open_jaws_at_drop_pose')
-            self.audit_event('release','detach_requested',part,{'model':part['name']})
-            released = self.set_weld(part['name'], False, lambda: self.sleep_with_belt(0.05))
-            self.audit_event('release','detach_result',part,{'confirmed_by_gazebo':bool(released),'arm_arrived':bool(arrived),'bucket_occupancy_verified':False})
-            self.get_logger().info("  -> release %s" % ("CONFIRMED by Gazebo" if released else "NOT confirmed"))
-            self.sleep_with_belt(0.4)
-            self.move_quintic(wp_bucket_hover + [0.016, 0.016], duration=0.40, phase='retract_from_bucket')
-
-            # Return to Side Ready Posture so camera is clear for the next incoming block
-            self.move_quintic(wp_ready, duration=0.65)
-
-            outcome = 'RELEASE_CONFIRMED_AND_ARM_SETTLED' if (released and arrived) else ('RELEASE_CONFIRMED_ARM_NOT_SETTLED' if released else 'RELEASE_NOT_CONFIRMED')
-            benchmarks.append({
-                'id': pid, 'color': detected_color, 'state': pose_state,
-                'action': 'SORT -> ' + detected_color,
-                'outcome': outcome, 'time_s': time.time() - t_cycle
-            })
-            self.audit_event('part','sequence_finished',part,{'outcome':outcome,'release_confirmed':bool(released),'arm_arrived':bool(arrived),'bucket_occupancy_verified':False})
-
-        # Keep circulating the skipped random blocks around the radial turns for 3 seconds at the end
-        self.belt_speed = 0.055
-        self.audit_event('conveyor','speed_target_changed',details={'target_m_s':0.055})
-        self.move_quintic([0.0, 0.0, 0.0, 0.0, 0.015, 0.015], duration=1.2, phase='end_of_run_park')
-        self.sleep_with_belt(2.5)
-        total_time = time.time() - run_start_time
-
-        self.get_logger().info("\n==========================================================================================")
-        self.get_logger().info("       CLOSED-LOOP STADIUM CONVEYOR 15-BLOCK SORTING CELL BENCHMARK REPORT                ")
-        self.get_logger().info("==========================================================================================")
-        self.get_logger().info("Block # | Camera Color | Pose State    | Assigned Action | Outcome          | Cycle Time")
-        self.get_logger().info("--------+--------------+---------------+-----------------+------------------+-----------")
-        sorted_red = 0
-        sorted_blue = 0
-        skipped_random = 0
-        for b in benchmarks:
-            if b['outcome'] == 'RELEASE_CONFIRMED_AND_ARM_SETTLED':
-                if b['color'] == 'RED':
-                    sorted_red += 1
-                elif b['color'] == 'BLUE':
-                    sorted_blue += 1
-            if b['outcome'] == 'CIRCULATED LOOP':
-                skipped_random += 1
-            t_str = ("%5.2f s" % b['time_s']) if b['time_s'] > 0.0 else "  -- (Loop)"
-            self.get_logger().info(
-                "  #%02d   | %-12s | %-13s | %-15s | %-16s | %s" % (
-                    b['id'], b['color'], b['state'], b['action'], b['outcome'], t_str
-                )
-            )
-        self.get_logger().info("------------------------------------------------------------------------------------------")
-        self.audit_part_results = benchmarks
-        self.audit_event('run','completed',details={'release_confirmed_and_arm_settled_red':sorted_red,'release_confirmed_and_arm_settled_blue':sorted_blue,'non_targets_skipped':skipped_random,'bucket_occupancy_verified':False})
-        self.get_logger().info("RED release sequences completed : %d / 5 (bucket occupancy not independently checked)" % sorted_red)
-        self.get_logger().info("BLUE release sequences completed: %d / 5 (bucket occupancy not independently checked)" % sorted_blue)
-        self.get_logger().info("Non-target workpieces skipped    : %d / 5" % skipped_random)
-        self.get_logger().info("Total Run Time         : %.2f s" % total_time)
-        self.get_logger().info("==========================================================================================")
-
-
-def main():
-    rclpy.init()
-    node = ClosedLoopStadiumConveyorCell()
-    status = 'completed'
+# Support direct execution, ROS 2 lib install, and pytest imports.
+_THIS_DIR = Path(__file__).resolve().parent
+if str(_THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR))
+
+from sorting_core import (  # noqa: E402
+    ALL_COLORS,
+    BLOCK_FALLEN_TOP_Z_M,
+    BLOCK_UPRIGHT_TOP_Z_M,
+    TARGET_COLORS,
+    AuditRecorder,
+    CameraFrameValidationError,
+    ConveyorPartConfig,
+    GraspEvaluator,
+    GraspStatus,
+    IKReachabilityError,
+    JorkKinematics,
+    QuinticPlanner,
+    SafetySortingFSM,
+    SortingStage,
+    StadiumConveyor,
+    VisionDetection,
+    VisionProcessor,
+    WorkpieceKalmanTracker,
+    load_kinematics_config,
+)
+
+try:
+    import rclpy
+    from rclpy.node import Node
+    from rclpy.parameter import Parameter
+    from sensor_msgs.msg import Image, JointState
+    from std_msgs.msg import Empty, Float64, String
+    from visualization_msgs.msg import Marker, MarkerArray
+
+    ROS2_AVAILABLE = True
+except ImportError:
+    ROS2_AVAILABLE = False
+    Node = object  # type: ignore[assignment,misc]
+
+COLOR_BGR = {
+    "RED": (20, 20, 240),
+    "BLUE": (240, 80, 20),
+    "YELLOW": (20, 225, 240),
+    "PURPLE": (220, 40, 190),
+    "ORANGE": (20, 130, 245),
+    "CYAN": (235, 225, 20),
+    "GREEN": (40, 220, 40),
+}
+
+READY_POSE = np.array([-0.55, -0.30, 0.30, 0.0, 0.016, 0.016], dtype=float)
+CRUISE_SPEED_MPS = 0.042
+GRASP_SPEED_MPS = 0.006
+TRANSPORT_SPEED_MPS = 0.016
+END_SPEED_MPS = 0.055
+
+
+def _draw_overlay_rgb(rgb: np.ndarray, det: Optional[VisionDetection]) -> np.ndarray:
+    """Draw bounding box, centroid, and label onto an RGB image copy without requiring cv2."""
+    out = rgb.copy()
+    h, w, _ = out.shape
+    cx, cy = w // 2, h // 2
+    # Center crosshair
+    out[max(0, cy - 6) : min(h, cy + 7), cx] = (255, 255, 255)
+    out[cy, max(0, cx - 6) : min(w, cx + 7)] = (255, 255, 255)
+    if det is None:
+        return out
+    u0, v0, u1, v1 = det.bbox_uv
+    u0, v0 = max(0, u0), max(0, v0)
+    u1, v1 = min(w - 1, u1), min(h - 1, v1)
+    bgr = COLOR_BGR.get(det.color, (255, 255, 255))
+    col = (bgr[2], bgr[1], bgr[0])
+    out[v0, u0 : u1 + 1] = col
+    out[v1, u0 : u1 + 1] = col
+    out[v0 : v1 + 1, u0] = col
+    out[v0 : v1 + 1, u1] = col
+    # Optional OpenCV label text when installed
     try:
-        time.sleep(1.0)
-        node.start_belt_thread()
-        node.run_sorting_cell()
-    except KeyboardInterrupt:
-        status = 'interrupted'
-        node.audit_event('run','interrupted')
-    except Exception as exc:
-        status = 'error'
-        node.audit_event('run','error',details={'exception':repr(exc)})
-        raise
+        import cv2
+
+        label = f"{det.color} ({det.pose_state}) {math.degrees(det.angle_rad):+.0f}deg"
+        cv2.putText(out, label, (u0, max(12, v0 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.38, col, 1)
+    except Exception:
+        pass
+    return out
+
+
+class VisionSortingCell(Node if ROS2_AVAILABLE else object):  # type: ignore[misc]
+    """ROS 2 Jazzy controller for the 4-DOF vision-guided sorting cell."""
+
+    def __init__(
+        self,
+        config_path: Optional[str] = None,
+        allow_metadata_fallback: bool = False,
+        dry_run: bool = False,
+        use_gz_cli: bool = False,
+        record_audit: bool = False,
+        audit_dir: Optional[str] = None,
+        standalone_mode: bool = False,
+    ):
+        self.standalone_mode = standalone_mode or (not ROS2_AVAILABLE)
+        self.allow_metadata_fallback = bool(allow_metadata_fallback)
+        self.dry_run = bool(dry_run)
+        self.use_gz_cli = bool(use_gz_cli)
+        self.record_audit = bool(record_audit)
+
+        if not self.standalone_mode:
+            super().__init__(
+                "vision_sorting_cell",
+                parameter_overrides=[Parameter("use_sim_time", Parameter.Type.BOOL, True)],
+            )
+            self.declare_parameter("allow_metadata_fallback", self.allow_metadata_fallback)
+            self.declare_parameter("dry_run", self.dry_run)
+            self.declare_parameter("use_gz_cli", self.use_gz_cli)
+            self.allow_metadata_fallback = bool(self.get_parameter("allow_metadata_fallback").value)
+            self.dry_run = bool(self.get_parameter("dry_run").value)
+            self.use_gz_cli = bool(self.get_parameter("use_gz_cli").value)
+
+        self.cfg = load_kinematics_config(config_path)
+        self.kin = JorkKinematics(self.cfg)
+        self.planner = QuinticPlanner()
+        self.conveyor = StadiumConveyor(self.cfg)
+        self.vision = VisionProcessor(self.cfg)
+        self.tracker = WorkpieceKalmanTracker()
+        self.grasp_eval = GraspEvaluator()
+        self.fsm = SafetySortingFSM(max_arrival_retries=2, max_release_retries=2)
+        self.buckets: Dict[str, List[float]] = {
+            k.upper(): [float(v) for v in val] for k, val in self.cfg["buckets"].items()
+        }
+
+        # State vectors: [joint_1, joint_2, joint_3, joint_4, finger_left_joint, finger_right_joint]
+        self.q_cmd = READY_POSE.copy()
+        self.q_meas = np.zeros(6, dtype=float)
+        self.dq_meas = np.zeros(6, dtype=float)
+        self.joint_state_received = False
+
+        # Camera frame cache
+        self.latest_rgb: Optional[np.ndarray] = None
+        self.latest_frame_time: float = 0.0
+        self.latest_detection: Optional[VisionDetection] = None
+        self.detection_history: List[VisionDetection] = []
+
+        # Bookkeeping & fault logging
+        self.pending_ids: List[int] = [p.part_id for p in sorted(self.conveyor.parts, key=lambda x: x.s0)]
+        self.part_results: List[Dict[str, Any]] = []
+        self.audit_fault_log: List[Dict[str, Any]] = []
+        self.last_belt_time_sec: Optional[float] = None
+        self.run_wall_start = time.monotonic()
+        self.run_sim_start = 0.0
+        self.active_phase = "idle"
+        self.active_part_id: Optional[int] = None
+        self.belt_enabled_for_run: bool = self.standalone_mode
+        self.startup_detach_done: bool = self.standalone_mode or self.dry_run
+        self.part_weld_state: Dict[int, str] = {}
+        self.part_weld_state_seq: Dict[int, int] = {}
+        self.part_weld_state_any_received: bool = False
+        self._warned_no_weld_state_topic: bool = False
+        self._last_tracker_warn_phase: Optional[str] = None
+
+        self.recorder: Optional[AuditRecorder] = None
+        if self.record_audit:
+            run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            out_root = Path(audit_dir) if audit_dir else Path.home() / ".ros" / "robot_sorting_audits"
+            self.recorder = AuditRecorder(out_root, run_id, self.cfg)
+
+        if not self.standalone_mode:
+            self._init_ros_interfaces()
+
+    def _init_ros_interfaces(self) -> None:
+        self.pubs = {
+            "j1": self.create_publisher(Float64, "/jork_arm/joint_1/cmd_pos", 10),
+            "j2": self.create_publisher(Float64, "/jork_arm/joint_2/cmd_pos", 10),
+            "j3": self.create_publisher(Float64, "/jork_arm/joint_3/cmd_pos", 10),
+            "j4": self.create_publisher(Float64, "/jork_arm/joint_4/cmd_pos", 10),
+            "fl": self.create_publisher(Float64, "/jork_arm/finger_left/cmd_pos", 10),
+            "fr": self.create_publisher(Float64, "/jork_arm/finger_right/cmd_pos", 10),
+        }
+
+        self.puck_pubs: Dict[Tuple[int, str], Any] = {}
+        for pid in range(1, 16):
+            self.puck_pubs[(pid, "x")] = self.create_publisher(Float64, f"/conveyor/puck_{pid}/cmd_x", 10)
+            self.puck_pubs[(pid, "y")] = self.create_publisher(Float64, f"/conveyor/puck_{pid}/cmd_y", 10)
+
+        self.grasp_pubs: Dict[Tuple[int, str], Any] = {}
+        for pid in range(1, 16):
+            self.grasp_pubs[(pid, "attach")] = self.create_publisher(
+                Empty, f"/jork_arm/grasp/part_{pid:02d}/attach", 10
+            )
+            self.grasp_pubs[(pid, "detach")] = self.create_publisher(
+                Empty, f"/jork_arm/grasp/part_{pid:02d}/detach", 10
+            )
+            self.create_subscription(
+                String,
+                f"/jork_arm/grasp/part_{pid:02d}/state",
+                self._make_weld_state_cb(pid),
+                10,
+            )
+
+        self.marker_pub = self.create_publisher(MarkerArray, "/sorting_cell/markers", 10)
+        self.annotated_pub = self.create_publisher(Image, "/vision/annotated_image", 5)
+
+        # Latest-sample QoS prevents stale backlog on /camera/image_raw and /joint_states.
+        self.create_subscription(JointState, "/joint_states", self._joint_state_cb, 5)
+        self.create_subscription(Image, "/camera/image_raw", self._camera_cb, 1)
+
+        # Managed ROS 2 timer (replaces unmanaged background thread with silent except: pass).
+        self.belt_timer = self.create_timer(0.02, self._belt_loop)
+
+    def now_sim_sec(self) -> float:
+        if not self.standalone_mode:
+            return float(self.get_clock().now().nanoseconds) * 1e-9
+        return time.monotonic()
+
+    def now_wall_sec(self) -> float:
+        return time.monotonic() - self.run_wall_start
+
+    def log_info(self, msg: str) -> None:
+        if not self.standalone_mode:
+            self.get_logger().info(msg)
+        else:
+            print(f"[INFO] {msg}")
+
+    def log_warn(self, msg: str) -> None:
+        if not self.standalone_mode:
+            self.get_logger().warn(msg)
+        else:
+            print(f"[WARN] {msg}", file=sys.stderr)
+
+    def log_error(self, msg: str) -> None:
+        if not self.standalone_mode:
+            self.get_logger().error(msg)
+        else:
+            print(f"[ERROR] {msg}", file=sys.stderr)
+
+    def _sleep_sim(self, seconds: float) -> None:
+        """Sleep advancing via ROS 2 executor spins, draining ready callbacks to stay current."""
+        if seconds <= 0.0:
+            return
+        if self.standalone_mode:
+            time.sleep(min(seconds, 0.002))
+            return
+        target = self.now_sim_sec() + seconds
+        while rclpy.ok() and self.now_sim_sec() < target:
+            # Wait for at least one callback, then drain any additional ready messages without blocking.
+            rclpy.spin_once(self, timeout_sec=0.005)
+            for _ in range(16):
+                if not rclpy.ok() or self.now_sim_sec() >= target:
+                    break
+                rclpy.spin_once(self, timeout_sec=0.0)
+
+    def _make_weld_state_cb(self, part_id: int):
+        def _cb(msg: Any) -> None:
+            state = str(msg.data).strip().lower()
+            if state:
+                self.part_weld_state[part_id] = state
+                self.part_weld_state_seq[part_id] = self.part_weld_state_seq.get(part_id, 0) + 1
+                self.part_weld_state_any_received = True
+        return _cb
+
+    def _weld_state_bridge_available(self, part_id: int) -> bool:
+        if self.part_weld_state_any_received:
+            return True
+        if self.standalone_mode:
+            return False
+        topic = f"/jork_arm/grasp/part_{part_id:02d}/state"
+        return self.count_publishers(topic) > 0
+
+    def _joint_state_cb(self, msg: Any) -> None:
+        idx_map = {
+            "joint_1": 0,
+            "joint_2": 1,
+            "joint_3": 2,
+            "joint_4": 3,
+            "finger_left_joint": 4,
+            "finger_right_joint": 5,
+        }
+        for i, name in enumerate(msg.name):
+            idx = idx_map.get(name)
+            if idx is None or i >= len(msg.position):
+                continue
+            self.q_meas[idx] = float(msg.position[i])
+            if i < len(msg.velocity):
+                self.dq_meas[idx] = float(msg.velocity[i])
+        self.joint_state_received = True
+        if self.recorder is not None:
+            self.recorder.log_joint_state(self.now_wall_sec(), self.now_sim_sec(), self.q_meas)
+
+    def _camera_cb(self, msg: Any) -> None:
+        now_sim = self.now_sim_sec()
+        stamp = float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9
+        frame_time = stamp if stamp > 0.0 else now_sim
+        try:
+            rgb = self.vision.decode_ros_image(
+                bytes(msg.data),
+                int(msg.width),
+                int(msg.height),
+                int(msg.step),
+                str(msg.encoding),
+                frame_time,
+                now_sec=now_sim if stamp > 0.0 else None,
+            )
+        except CameraFrameValidationError as exc:
+            msg_str = str(exc)
+            if "Stale camera frame" in msg_str or "Future-stamped" in msg_str:
+                self.log_warn(f"[camera_cb] Dropping frame: {msg_str}")
+                self.latest_detection = None
+            else:
+                self._record_fault("camera_cb", exc)
+            return
+
+        self.latest_rgb = rgb
+        self.latest_frame_time = frame_time
+        det = self.vision.detect_closest(rgb, timestamp_sec=frame_time)
+        self.latest_detection = det
+        if det is not None:
+            self.detection_history.append(det)
+            if len(self.detection_history) > 30:
+                self.detection_history = self.detection_history[-30:]
+            if self.belt_enabled_for_run:
+                self.tracker.update(det, initial_vy=self.conveyor.current_speed)
+
+        self._publish_annotated_image(rgb, det, msg.header)
+        self._publish_markers(det)
+
+    def _publish_annotated_image(self, rgb: np.ndarray, det: Optional[VisionDetection], header: Any) -> None:
+        if self.standalone_mode:
+            return
+        overlay = _draw_overlay_rgb(rgb, det)
+        out = Image()
+        out.header = header
+        out.height = int(overlay.shape[0])
+        out.width = int(overlay.shape[1])
+        out.encoding = "rgb8"
+        out.is_bigendian = 0
+        out.step = int(overlay.shape[1] * 3)
+        out.data = overlay.tobytes()
+        self.annotated_pub.publish(out)
+
+    def _publish_markers(self, det: Optional[VisionDetection]) -> None:
+        if self.standalone_mode:
+            return
+        ma = MarkerArray()
+        for idx, (color, xyz) in enumerate(self.buckets.items()):
+            m = Marker()
+            m.header.frame_id = "world"
+            m.ns = "buckets"
+            m.id = idx
+            m.type = Marker.CUBE
+            m.action = Marker.ADD
+            m.pose.position.x, m.pose.position.y, m.pose.position.z = xyz[0], xyz[1], 0.04
+            m.scale.x, m.scale.y, m.scale.z = 0.14, 0.14, 0.08
+            m.color.a = 0.35
+            m.color.r = 1.0 if color == "RED" else 0.1
+            m.color.g = 0.1
+            m.color.b = 0.9 if color == "BLUE" else 0.1
+            ma.markers.append(m)
+
+        if det is not None:
+            dm = Marker()
+            dm.header.frame_id = "world"
+            dm.ns = "detection"
+            dm.id = 100
+            dm.type = Marker.SPHERE
+            dm.action = Marker.ADD
+            dm.pose.position.x = det.world_xy[0]
+            dm.pose.position.y = det.world_xy[1]
+            dm.pose.position.z = det.world_z_top
+            dm.scale.x = dm.scale.y = dm.scale.z = 0.025
+            dm.color.a = 0.9
+            dm.color.r = 1.0 if det.color in ("RED", "YELLOW", "ORANGE", "PURPLE") else 0.1
+            dm.color.g = 1.0 if det.color in ("GREEN", "YELLOW", "CYAN") else 0.1
+            dm.color.b = 1.0 if det.color in ("BLUE", "CYAN", "PURPLE") else 0.1
+            ma.markers.append(dm)
+
+        self.marker_pub.publish(ma)
+
+    def _record_fault(self, subsystem: str, exc: Exception) -> None:
+        entry = {
+            "wall_time_s": self.now_wall_sec(),
+            "sim_time_s": self.now_sim_sec(),
+            "subsystem": subsystem,
+            "error_type": type(exc).__name__,
+            "error_message": str(exc),
+            "traceback": traceback.format_exc(),
+        }
+        self.audit_fault_log.append(entry)
+        self.log_error(f"[{subsystem}] {type(exc).__name__}: {exc}")
+        if self.recorder is not None:
+            self.recorder.log_phase(entry["wall_time_s"], entry["sim_time_s"], subsystem, "fault", self.active_part_id, entry)
+
+    def _belt_loop(self) -> None:
+        try:
+            now = self.now_sim_sec()
+            if not self.belt_enabled_for_run:
+                self.last_belt_time_sec = None
+                if not self.standalone_mode and now > 0.0 and self.joint_state_received:
+                    for p in self.conveyor.parts:
+                        mx, my = Float64(), Float64()
+                        mx.data, my.data = 0.0, 0.0
+                        self.puck_pubs[(p.puck_id, "x")].publish(mx)
+                        self.puck_pubs[(p.puck_id, "y")].publish(my)
+                return
+
+            if self.last_belt_time_sec is None:
+                dt = 0.0
+            else:
+                dt = now - self.last_belt_time_sec
+            self.last_belt_time_sec = now
+            self.conveyor.step(dt)
+            if abs(self.conveyor.target_speed - self.conveyor.current_speed) > 1e-4:
+                self.tracker.set_velocity_hint(0.0, self.conveyor.current_speed)
+
+            if not self.standalone_mode:
+                for p in self.conveyor.parts:
+                    dx, dy = self.conveyor.part_joint_offsets(p)
+                    mx, my = Float64(), Float64()
+                    mx.data, my.data = float(dx), float(dy)
+                    self.puck_pubs[(p.puck_id, "x")].publish(mx)
+                    self.puck_pubs[(p.puck_id, "y")].publish(my)
+
+            if self.recorder is not None:
+                self.recorder.log_conveyor(self.now_wall_sec(), now, self.conveyor)
+        except Exception as exc:
+            self.conveyor.emergency_stop()
+            self._record_fault("conveyor_belt_loop", exc)
+
+    def publish_cmd(self, q6: Sequence[float]) -> None:
+        cmd = np.asarray(q6, dtype=float)
+        cmd[4] = self.kin.clamp_finger(cmd[4])
+        cmd[5] = self.kin.clamp_finger(cmd[5])
+        self.q_cmd = cmd.copy()
+        if self.standalone_mode:
+            # First-order damped response for offline self-tests.
+            effective = cmd.copy()
+            if getattr(self, "_sim_block_between_jaws", False):
+                # 22 mm block halts symmetrical parallel fingers around -0.0028 m.
+                effective[4] = max(effective[4], -0.0028)
+                effective[5] = max(effective[5], -0.0028)
+            alpha = 0.85
+            prev = self.q_meas.copy()
+            self.q_meas = prev + alpha * (effective - prev)
+            self.dq_meas = (self.q_meas - prev) / 0.02
+            self.joint_state_received = True
+            return
+        for key, val in zip(("j1", "j2", "j3", "j4", "fl", "fr"), cmd):
+            msg = Float64()
+            msg.data = float(val)
+            self.pubs[key].publish(msg)
+
+    def _set_belt_speed(self, speed_m_s: float, part_id: Optional[int] = None) -> None:
+        self.conveyor.set_target_speed(speed_m_s)
+        self.tracker.set_velocity_hint(0.0, self.conveyor.current_speed)
+        if self.recorder is not None:
+            self.recorder.log_phase(
+                self.now_wall_sec(),
+                self.now_sim_sec(),
+                "conveyor",
+                "speed_target_changed",
+                part_id,
+                {"target_m_s": speed_m_s},
+            )
+
+    def move_quintic(
+        self,
+        target6: Sequence[float],
+        duration: float,
+        phase_name: str,
+        part_id: Optional[int] = None,
+        rate_hz: float = 60.0,
+    ) -> float:
+        """Execute velocity-capped quintic trajectory seeded from measured joint state."""
+        q_start = self.q_meas.copy() if self.joint_state_received else self.q_cmd.copy()
+        q_end = np.asarray(target6, dtype=float).copy()
+        T = self.planner.minimum_duration(q_start, q_end, duration)
+        steps = max(6, int(math.ceil(T * rate_hz)))
+        dt = T / float(steps)
+
+        self.active_phase = phase_name
+        self.active_part_id = part_id
+        t0_wall = self.now_wall_sec()
+        if self.recorder is not None:
+            self.recorder.log_phase(
+                t0_wall, self.now_sim_sec(), phase_name, "started", part_id, {"duration_s": T, "target": q_end.tolist()}
+            )
+
+        for k in range(1, steps + 1):
+            q_ref, _v_ref, _a_ref = self.planner.sample(q_start, q_end, k * dt, T)
+            self.publish_cmd(q_ref)
+            if self.recorder is not None:
+                self.recorder.log_motion(self.now_wall_sec(), self.now_sim_sec(), phase_name, q_ref, self.q_meas)
+            self._sleep_sim(dt)
+
+        elapsed = self.now_wall_sec() - t0_wall
+        if self.recorder is not None:
+            self.recorder.log_phase(
+                self.now_wall_sec(), self.now_sim_sec(), phase_name, "completed", part_id, {"elapsed_wall_s": elapsed}
+            )
+        return float(np.max(np.abs(q_end[:4] - self.q_meas[:4])))
+
+    def move_puck_tracked(
+        self,
+        part: ConveyorPartConfig,
+        z_start: float,
+        z_end: float,
+        finger_start: float,
+        finger_end: float,
+        duration: float,
+        phase_name: str,
+        roll_rad: float = 0.0,
+        rate_hz: float = 60.0,
+        target_color: Optional[str] = None,
+    ) -> None:
+        """Continuously update IK target from fresh vision (bounded) or conveyor model."""
+        q_start = self.q_meas.copy() if self.joint_state_received else self.q_cmd.copy()
+        eff_duration = float(duration)
+        if phase_name == "approach_pre_descent":
+            mx0, my0 = self.conveyor.part_world_xy(part)
+            ik0 = self.kin.solve_ik(mx0, my0, z_start, roll=roll_rad)
+            eff_duration = self.planner.minimum_duration(
+                q_start, np.array([*ik0.q, finger_start, finger_start], dtype=float), duration
+            )
+
+        steps = max(6, int(math.ceil(eff_duration * rate_hz)))
+        dt = eff_duration / float(steps)
+        color_match = (target_color or part.color).upper()
+        self.active_phase = phase_name
+        self.active_part_id = part.part_id
+        if self.recorder is not None:
+            self.recorder.log_phase(
+                self.now_wall_sec(),
+                self.now_sim_sec(),
+                phase_name,
+                "started",
+                part.part_id,
+                {"duration_s": eff_duration, "z_start_m": z_start, "z_end_m": z_end},
+            )
+
+        for k in range(1, steps + 1):
+            s, _ds, _dds = self.planner.quintic_scalars(k / float(steps))
+            z_now = z_start + s * (z_end - z_start)
+            f_now = finger_start + s * (finger_end - finger_start)
+            model_xy = self.conveyor.part_world_xy(part)
+            px, py = model_xy
+            now_sim = self.now_sim_sec()
+            age = self.tracker.measurement_age(now_sim)
+            if (
+                self.tracker.last_color == color_match
+                and self.tracker.updates >= 2
+                and 0.0 <= age <= 0.25
+            ):
+                vis_xy = self.tracker.extrapolate_from_measurement(
+                    now_sim, 0.0, self.conveyor.current_speed
+                )
+                if vis_xy is not None:
+                    dev = math.hypot(vis_xy[0] - model_xy[0], vis_xy[1] - model_xy[1])
+                    if dev <= 0.015:
+                        px, py = vis_xy
+                    else:
+                        warn_key = f"{part.part_id}:{phase_name}"
+                        if self._last_tracker_warn_phase != warn_key:
+                            self._last_tracker_warn_phase = warn_key
+                            self.log_warn(
+                                f"part_{part.part_id:02d} [{phase_name}]: vision/model deviation "
+                                f"{dev * 1000:.1f} mm > 15.0 mm; using conveyor model."
+                            )
+
+            ik = self.kin.solve_ik(px, py, z_now, roll=roll_rad)
+            # Smooth quintic blend from q_start on approach to eliminate step jumps.
+            arm_q = (1.0 - s) * q_start[:4] + s * ik.q if phase_name == "approach_pre_descent" else ik.q
+            q_ref = np.array([*arm_q, f_now, f_now], dtype=float)
+            self.publish_cmd(q_ref)
+            if self.recorder is not None:
+                self.recorder.log_motion(self.now_wall_sec(), self.now_sim_sec(), phase_name, q_ref, self.q_meas)
+            self._sleep_sim(dt)
+
+        if self.recorder is not None:
+            self.recorder.log_phase(self.now_wall_sec(), self.now_sim_sec(), phase_name, "completed", part.part_id)
+
+    def _send_grasp_signal(self, part_id: int, action: str) -> bool:
+        """Publish attach/detach via bridged ROS 2 topic (or optional gz CLI fallback)."""
+        if self.dry_run or self.standalone_mode:
+            return True
+        if self.use_gz_cli:
+            topic = f"/jork_arm/grasp/part_{part_id:02d}/{action}"
+            proc = subprocess.run(
+                ["gz", "topic", "-t", topic, "-m", "gz.msgs.Empty", "-p", " "],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            return proc.returncode == 0
+        pub = self.grasp_pubs.get((part_id, action))
+        if pub is None:
+            return False
+        pub.publish(Empty())
+        return True
+
+    def wait_for_sim_ready(self, timeout_wall_s: float = 30.0) -> bool:
+        """Block until /clock > 0, /joint_states arrives, and Gazebo bridges are matched."""
+        if self.standalone_mode:
+            return True
+        t0 = time.monotonic()
+        deadline = t0 + timeout_wall_s
+        while rclpy.ok() and time.monotonic() < deadline and self.now_sim_sec() <= 0.0:
+            rclpy.spin_once(self, timeout_sec=0.05)
+        if self.now_sim_sec() <= 0.0:
+            self.log_error(f"Timed out after {timeout_wall_s:.1f}s waiting for /clock > 0.")
+            return False
+
+        while rclpy.ok() and time.monotonic() < deadline and not self.joint_state_received:
+            rclpy.spin_once(self, timeout_sec=0.05)
+        if not self.joint_state_received:
+            self.log_error(f"Timed out after {timeout_wall_s:.1f}s waiting for /joint_states.")
+            return False
+
+        required_pubs = list(self.pubs.values()) + list(self.puck_pubs.values())
+        if not self.use_gz_cli and not self.dry_run:
+            required_pubs.extend(self.grasp_pubs[(pid, "detach")] for pid in range(1, 16))
+        pub_deadline = min(deadline, time.monotonic() + 10.0)
+        unmatched = sum(1 for pub in required_pubs if pub.get_subscription_count() == 0)
+        while rclpy.ok() and time.monotonic() < pub_deadline and unmatched > 0:
+            rclpy.spin_once(self, timeout_sec=0.05)
+            unmatched = sum(1 for pub in required_pubs if pub.get_subscription_count() == 0)
+        if unmatched > 0:
+            self.log_warn(
+                f"Publisher discovery timed out with {unmatched}/{len(required_pubs)} unmatched topics."
+            )
+        self.log_info(
+            f"Simulation ready in {time.monotonic() - t0:.2f}s wall (sim={self.now_sim_sec():.3f}s, "
+            f"matched={len(required_pubs) - unmatched}/{len(required_pubs)} topics)."
+        )
+        return True
+
+    def ensure_all_parts_detached(
+        self, timeout_sim_s: float = 4.0, retry_interval_s: float = 0.15, min_sim_s: float = 0.60
+    ) -> bool:
+        """Ensure all 15 DetachableJoint plugins are detached before arm motion or belt start."""
+        if self.standalone_mode or self.dry_run:
+            self.startup_detach_done = True
+            return True
+
+        start_sim = self.now_sim_sec()
+        deadline = start_sim + timeout_sim_s
+        next_burst = start_sim
+        bursts = 0
+
+        while rclpy.ok():
+            now = self.now_sim_sec()
+            attached_ids = [pid for pid in range(1, 16) if self.part_weld_state.get(pid) == "attached"]
+            confirmed_ids = [pid for pid in range(1, 16) if self.part_weld_state.get(pid) == "detached"]
+            if len(confirmed_ids) == 15:
+                self.startup_detach_done = True
+                self.log_info(
+                    f"Startup detach confirmed for all 15 parts in {now - start_sim:.2f}s sim ({bursts} bursts)."
+                )
+                return True
+            if bursts >= 4 and (now - start_sim) >= min_sim_s and not attached_ids:
+                self.startup_detach_done = True
+                self.log_info(
+                    f"Startup detach completed after {bursts} bursts ({now - start_sim:.2f}s sim): "
+                    f"{len(confirmed_ids)}/15 explicitly confirmed 'detached', 0 reported 'attached'."
+                )
+                return True
+            if now >= deadline:
+                if attached_ids:
+                    self.log_error(
+                        f"Startup detach FAILED; parts still reported 'attached': {attached_ids}"
+                    )
+                    return False
+                self.startup_detach_done = True
+                self.log_warn(
+                    f"Startup detach timeout with {len(confirmed_ids)}/15 confirmed; 0 reported 'attached'."
+                )
+                return True
+
+            if now >= next_burst:
+                for pid in range(1, 16):
+                    if self.part_weld_state.get(pid) != "detached":
+                        self._send_grasp_signal(pid, "detach")
+                bursts += 1
+                next_burst = now + retry_interval_s
+            self._sleep_sim(0.03)
+        return False
+
+    def _command_and_confirm_weld(
+        self,
+        part_id: int,
+        action: str,
+        timeout_s: float = 0.80,
+        retry_interval_s: float = 0.15,
+        min_settle_s: float = 0.12,
+    ) -> bool:
+        """Publish attach/detach and wait for Gazebo DetachableJoint state confirmation & settle."""
+        if self.dry_run or self.standalone_mode:
+            return True
+        expected = "attached" if action == "attach" else "detached"
+        prev_state = self.part_weld_state.get(part_id)
+        prev_seq = self.part_weld_state_seq.get(part_id, 0)
+        start_sim = self.now_sim_sec()
+        deadline = start_sim + timeout_s
+        next_send = start_sim + retry_interval_s
+
+        pub_ok = self._send_grasp_signal(part_id, action)
+        while rclpy.ok():
+            now = self.now_sim_sec()
+            elapsed = now - start_sim
+            bridge_live = self._weld_state_bridge_available(part_id)
+            cur_state = self.part_weld_state.get(part_id)
+            cur_seq = self.part_weld_state_seq.get(part_id, 0)
+            confirmed = (cur_state == expected) and (cur_seq > prev_seq or prev_state == expected)
+
+            if confirmed and elapsed >= min_settle_s:
+                return True
+            if not bridge_live and elapsed >= max(min_settle_s, 0.15):
+                if not self._warned_no_weld_state_topic:
+                    self._warned_no_weld_state_topic = True
+                    self.log_warn(
+                        "No DetachableJoint state feedback topic active; proceeding after settle delay."
+                    )
+                return pub_ok
+            if now >= deadline:
+                if bridge_live:
+                    self.log_warn(
+                        f"part_{part_id:02d}: {action} not confirmed within {timeout_s:.2f}s sim "
+                        f"(state={cur_state!r}, prev={prev_state!r})."
+                    )
+                    return False
+                return pub_ok
+            if not confirmed and now >= next_send:
+                pub_ok = self._send_grasp_signal(part_id, action) or pub_ok
+                next_send = now + retry_interval_s
+            self._sleep_sim(0.02)
+        return False
+
+    def _wait_for_fingers_settled(self, timeout_s: float = 1.2, min_dwell_s: float = 0.08) -> None:
+        if self.standalone_mode:
+            self.dq_meas[4:6] = 0.0
+            return
+        deadline = self.now_sim_sec() + timeout_s
+        settled_since: Optional[float] = None
+        while rclpy.ok() and self.now_sim_sec() < deadline:
+            now = self.now_sim_sec()
+            if max(abs(self.dq_meas[4]), abs(self.dq_meas[5])) <= self.grasp_eval.settled_vel_mps:
+                if settled_since is None:
+                    settled_since = now
+                elif (now - settled_since) >= min_dwell_s:
+                    return
+            else:
+                settled_since = None
+            self._sleep_sim(0.02)
+
+    def _is_valid_pickup_detection(
+        self, det: Optional[VisionDetection], now_sim: float, enter_sim: Optional[float] = None
+    ) -> bool:
+        if det is None:
+            return False
+        age = now_sim - det.timestamp_sec
+        if age > self.vision.max_frame_age_sec or age < -0.05:
+            return False
+        if not self.standalone_mode:
+            if enter_sim is not None and det.timestamp_sec < enter_sim - 0.15:
+                return False
+            if abs(det.world_xy[1]) > 0.060:
+                return False
+        return True
+
+    def _classify_part(self, part: ConveyorPartConfig, wait_s: float = 0.45) -> Tuple[Optional[str], str, float, bool]:
+        """Return `(detected_color, pose_state, roll_rad, used_fallback)`.
+
+        When running live with ROS 2, wait up to `wait_s` sim seconds for a fresh frame
+        captured while the workpiece is near the pickup center (`|y| <= 0.060 m`) so
+        side-face perspective distortion and stale prior detections cannot misclassify it.
+        """
+        enter_sim = self.now_sim_sec()
+        if not self.standalone_mode:
+            deadline = enter_sim + wait_s
+            while rclpy.ok():
+                if self._is_valid_pickup_detection(self.latest_detection, self.now_sim_sec(), enter_sim):
+                    break
+                if self.now_sim_sec() >= deadline:
+                    break
+                self._sleep_sim(0.02)
+
+        det = self.latest_detection
+        if self._is_valid_pickup_detection(det, self.now_sim_sec(), enter_sim):
+            if self.recorder is not None:
+                self.recorder.log_phase(
+                    self.now_wall_sec(),
+                    self.now_sim_sec(),
+                    "vision",
+                    "classification",
+                    part.part_id,
+                    {
+                        "camera_detection_available": True,
+                        "detected_color": det.color,
+                        "expected_color": part.color,
+                        "pose_state": det.pose_state,
+                        "image_angle_rad": det.angle_rad,
+                        "camera_xy_m": list(det.world_xy),
+                        "metadata_fallback_used": False,
+                    },
+                )
+            return det.color, det.pose_state, det.angle_rad, False
+
+        if self.allow_metadata_fallback:
+            if self.recorder is not None:
+                self.recorder.log_phase(
+                    self.now_wall_sec(),
+                    self.now_sim_sec(),
+                    "vision",
+                    "classification",
+                    part.part_id,
+                    {
+                        "camera_detection_available": False,
+                        "detected_color": part.color,
+                        "expected_color": part.color,
+                        "pose_state": "Upright",
+                        "metadata_fallback_used": True,
+                    },
+                )
+            return part.color, "Upright", 0.0, True
+
+        return None, "Upright", 0.0, False
+
+    def _reset_detection_cache(self) -> None:
+        self.tracker.reset()
+        self.latest_detection = None
+        self._last_tracker_warn_phase = None
+
+    def process_part(self, part: ConveyorPartConfig, drop_tol_rad: float = 0.06) -> Dict[str, Any]:
+        """Execute full deterministic sorting cycle for one workpiece."""
+        t_start = self.now_wall_sec()
+        color = part.color
+        pose_state = "Upright"
+        try:
+            detected_color, pose_state, roll_rad, used_fallback = self._classify_part(part)
+            if detected_color is None:
+                self.log_warn(f"part_{part.part_id:02d}: no fresh camera detection; skipping (metadata fallback disabled).")
+                return {
+                    "id": part.part_id,
+                    "color": part.color,
+                    "state": pose_state,
+                    "action": "SKIP (No Camera)",
+                    "outcome": "SKIPPED_NO_DETECTION",
+                    "time_s": 0.0,
+                }
+            color = detected_color
+
+            if color not in TARGET_COLORS:
+                self.log_info(f"part_{part.part_id:02d}: distractor {color} ({pose_state}) -> skip.")
+                return {
+                    "id": part.part_id,
+                    "color": color,
+                    "state": pose_state,
+                    "action": "SKIP (Random)",
+                    "outcome": "CIRCULATED LOOP",
+                    "time_s": 0.0,
+                }
+
+            self.fsm.start_cycle()
+            z_grasp = self.kin.z_grasp_fallen if pose_state == "Tilted/Fallen" else self.kin.z_grasp_upright
+            open_pos = 0.018 if pose_state == "Tilted/Fallen" else 0.015
+            self._set_belt_speed(GRASP_SPEED_MPS, part.part_id)
+
+            self.move_puck_tracked(
+                part, 0.185, 0.175, open_pos, open_pos, 0.45, "approach_pre_descent", roll_rad, target_color=color
+            )
+            self.move_puck_tracked(
+                part, 0.175, z_grasp, open_pos, open_pos, 0.55, "approach_final_descent", roll_rad, target_color=color
+            )
+
+            # Close fingers FIRST and wait for velocity settling before evaluating grasp state.
+            self.move_puck_tracked(
+                part, z_grasp, z_grasp, open_pos, -0.012, 0.50, "gripper_close", roll_rad, target_color=color
+            )
+            self._wait_for_fingers_settled(timeout_s=1.2, min_dwell_s=0.08)
+            grasp = self.grasp_eval.evaluate(
+                self.q_meas[4],
+                self.q_meas[5],
+                self.dq_meas[4],
+                self.dq_meas[5],
+                transport_mode="contact_only" if self.dry_run else "detachable_joint",
+            )
+            if grasp.status == GraspStatus.STILL_MOVING:
+                self.log_warn(f"part_{part.part_id:02d}: {grasp.reason}")
+            if self.recorder is not None:
+                self.recorder.log_phase(
+                    self.now_wall_sec(),
+                    self.now_sim_sec(),
+                    "grasp",
+                    "finger_position_check",
+                    part.part_id,
+                    {
+                        "status": grasp.status.value,
+                        "finger_left_m": grasp.finger_left_m,
+                        "finger_right_m": grasp.finger_right_m,
+                        "object_detected": grasp.object_detected,
+                        "transport_mode": grasp.transport_mode,
+                        "used_metadata_fallback": used_fallback,
+                    },
+                )
+
+            next_stage = self.fsm.on_grasp_verified(grasp.status != GraspStatus.EMPTY_CLOSE)
+            if next_stage == SortingStage.SKIP_RECOVERY:
+                self.move_puck_tracked(
+                    part, z_grasp, 0.185, open_pos, open_pos, 0.40, "skip_retract", 0.0, target_color=color
+                )
+                self._set_belt_speed(CRUISE_SPEED_MPS, part.part_id)
+                return {
+                    "id": part.part_id,
+                    "color": color,
+                    "state": pose_state,
+                    "action": "SKIP (Empty Grasp)",
+                    "outcome": "GRASP_EMPTY_RECOVERY",
+                    "time_s": self.now_wall_sec() - t_start,
+                }
+
+            attached = self._command_and_confirm_weld(
+                part.part_id, "attach", timeout_s=0.80, retry_interval_s=0.15, min_settle_s=0.12
+            )
+            if not attached:
+                self.log_error(f"part_{part.part_id:02d}: attach unconfirmed; aborting lift and recovering.")
+                self.move_puck_tracked(
+                    part, z_grasp, 0.185, open_pos, open_pos, 0.40, "attach_fail_retract", 0.0, target_color=color
+                )
+                self.move_quintic(READY_POSE, 0.65, "return_to_ready", part.part_id)
+                self._set_belt_speed(CRUISE_SPEED_MPS, part.part_id)
+                return {
+                    "id": part.part_id,
+                    "color": color,
+                    "state": pose_state,
+                    "action": "SKIP (Attach Failed)",
+                    "outcome": "ATTACH_FAILED_RECOVERY",
+                    "time_s": self.now_wall_sec() - t_start,
+                }
+
+            self.move_puck_tracked(
+                part, z_grasp, 0.205, -0.012, -0.012, 0.50, "lift_clear_of_cradle", roll_rad, target_color=color
+            )
+            self._set_belt_speed(TRANSPORT_SPEED_MPS, part.part_id)
+
+            bx, by, bz = self.buckets[color]
+            ik_hover = self.kin.solve_ik(bx, by, 0.220, roll=0.0)
+            ik_drop = self.kin.solve_ik(bx, by, bz, roll=0.0)
+            self.move_quintic([*ik_hover.q, -0.012, -0.012], 1.6, "transport_to_bucket_hover", part.part_id)
+            drop_err = self.move_quintic([*ik_drop.q, -0.012, -0.012], 0.8, "bucket_final_descent", part.part_id)
+
+            stage = self.fsm.on_drop_arrival_check(drop_err <= drop_tol_rad, drop_err)
+            while stage == SortingStage.DROP_CHECK:
+                drop_err = self.move_quintic([*ik_drop.q, -0.012, -0.012], 0.5, "bucket_arrival_retry", part.part_id)
+                stage = self.fsm.on_drop_arrival_check(drop_err <= drop_tol_rad, drop_err)
+
+            if stage == SortingStage.SAFE_ABORT:
+                self.log_error(f"part_{part.part_id:02d}: SAFE_ABORT ({'; '.join(self.fsm.state.faults)})")
+                self._set_belt_speed(CRUISE_SPEED_MPS, part.part_id)
+                return {
+                    "id": part.part_id,
+                    "color": color,
+                    "state": pose_state,
+                    "action": f"ABORT -> {color}",
+                    "outcome": "SAFE_ABORT_NOT_RELEASED",
+                    "time_s": self.now_wall_sec() - t_start,
+                }
+
+            self.move_quintic([*ik_drop.q, 0.016, 0.016], 0.35, "open_jaws_at_drop_pose", part.part_id)
+            released = self._command_and_confirm_weld(
+                part.part_id, "detach", timeout_s=0.45, retry_interval_s=0.15, min_settle_s=0.15
+            )
+            stage = self.fsm.on_release_result(released)
+            while stage == SortingStage.RELEASE:
+                released = self._command_and_confirm_weld(
+                    part.part_id, "detach", timeout_s=0.45, retry_interval_s=0.15, min_settle_s=0.15
+                )
+                stage = self.fsm.on_release_result(released)
+
+            self.move_quintic([*ik_hover.q, 0.016, 0.016], 0.40, "retract_from_bucket", part.part_id)
+            self.move_quintic(READY_POSE, 0.65, "return_to_ready", part.part_id)
+            self.fsm.on_retract_done()
+            self._set_belt_speed(CRUISE_SPEED_MPS, part.part_id)
+
+            elapsed = self.now_wall_sec() - t_start
+            outcome = "RELEASE_CONFIRMED_AND_ARM_SETTLED" if released else "SAFE_ABORT_RELEASE_FAILED"
+            return {
+                "id": part.part_id,
+                "color": color,
+                "state": pose_state,
+                "action": f"SORT -> {color}",
+                "outcome": outcome,
+                "time_s": elapsed,
+            }
+        except IKReachabilityError as exc:
+            self._record_fault("ik_solver", exc)
+            self._set_belt_speed(CRUISE_SPEED_MPS, part.part_id)
+            return {
+                "id": part.part_id,
+                "color": color,
+                "state": pose_state,
+                "action": "SKIP (IK Fault)",
+                "outcome": "IK_UNREACHABLE",
+                "time_s": self.now_wall_sec() - t_start,
+            }
+        finally:
+            self._reset_detection_cache()
+
+    def run_all_parts(self) -> List[Dict[str, Any]]:
+        if not self.wait_for_sim_ready():
+            if self.recorder is not None:
+                self.recorder.finalize(
+                    self.part_results, self.now_wall_sec(), 0.0, status="failed_sim_not_ready"
+                )
+            return []
+        self.run_sim_start = self.now_sim_sec()
+        if not self.ensure_all_parts_detached():
+            if self.recorder is not None:
+                self.recorder.finalize(
+                    self.part_results, self.now_wall_sec(), 0.0, status="failed_startup_detach"
+                )
+            return []
+        self.move_quintic(READY_POSE, 1.0, "startup_to_ready")
+        self._reset_detection_cache()
+        self.last_belt_time_sec = None
+        self.belt_enabled_for_run = True
+        self._set_belt_speed(CRUISE_SPEED_MPS)
+
+        while self.pending_ids and (self.standalone_mode or rclpy.ok()):
+            part = self.conveyor.find_part_in_window(self.pending_ids)
+            if part is None:
+                self._sleep_sim(0.03)
+                continue
+            self.pending_ids.remove(part.part_id)
+            res = self.process_part(part)
+            self.part_results.append(res)
+            self.log_info(f"Completed part_{part.part_id:02d}: {res['action']} -> {res['outcome']}")
+
+        self._set_belt_speed(END_SPEED_MPS)
+        if self.recorder is not None:
+            self.recorder.finalize(
+                self.part_results,
+                self.now_wall_sec(),
+                self.now_sim_sec() - self.run_sim_start,
+            )
+        return self.part_results
+
+
+def run_self_test() -> int:
+    """Offline end-to-end verification exercising kinematics, conveyor, vision, grasp & FSM."""
+    ctrl = VisionSortingCell(standalone_mode=True, dry_run=True, allow_metadata_fallback=False)
+    # Verify exact FK/IK at upright grasp & both buckets
+    for label, xyz in [
+        ("upright_pick", (ctrl.cfg["belt_x"], 0.0, ctrl.cfg["Z_grasp_upright"])),
+        ("bucket_red", tuple(ctrl.cfg["buckets"]["RED"])),
+        ("bucket_blue", tuple(ctrl.cfg["buckets"]["BLUE"])),
+    ]:
+        ik = ctrl.kin.solve_ik(*xyz)
+        assert ik.within_limits and abs(ik.z_error_m) < 1e-4, f"{label} IK invalid: {ik}"
+
+    # Verify synthetic overhead camera rendering for a RED upright block at pickup center
+    rgb = np.full((240, 320, 3), 50, dtype=np.uint8)
+    u0, v0 = ctrl.vision.project_world_to_pixel(ctrl.cfg["belt_x"] - 0.011, -0.011, BLOCK_UPRIGHT_TOP_Z_M)
+    u1, v1 = ctrl.vision.project_world_to_pixel(ctrl.cfg["belt_x"] + 0.011, +0.011, BLOCK_UPRIGHT_TOP_Z_M)
+    rgb[int(round(min(v0, v1))) : int(round(max(v0, v1))) + 1, int(round(min(u0, u1))) : int(round(max(u0, u1))) + 1] = (245, 25, 25)
+    det = ctrl.vision.detect_closest(rgb, timestamp_sec=ctrl.now_sim_sec())
+    assert det is not None and det.color == "RED" and det.pose_state == "Upright", f"Unexpected det: {det}"
+    err_xy = math.hypot(det.world_xy[0] - ctrl.cfg["belt_x"], det.world_xy[1])
+    assert err_xy < 0.003, f"Camera centroid error too large: {err_xy:.5f} m"
+
+    # Re-stamp after first OpenCV import/detection so wall-clock test latency doesn't trip 0.5s staleness.
+    from dataclasses import replace
+
+    # 1) Unobstructed close must be caught as empty grasp and trigger safe recovery.
+    ctrl.latest_detection = replace(det, timestamp_sec=ctrl.now_sim_sec())
+    ctrl.q_meas = READY_POSE.copy()
+    ctrl.joint_state_received = True
+    ctrl.dq_meas[4:6] = 0.0
+    ctrl._sim_block_between_jaws = False
+    red_part = ctrl.conveyor.parts[0]
+    empty_res = ctrl.process_part(red_part)
+    assert empty_res["outcome"] == "GRASP_EMPTY_RECOVERY", f"Expected empty grasp recovery: {empty_res}"
+
+    # 2) Occupied close (22 mm block halting fingers at -2.8 mm) must complete sort cleanly.
+    ctrl.latest_detection = replace(det, timestamp_sec=ctrl.now_sim_sec())
+    ctrl.q_meas = READY_POSE.copy()
+    ctrl.dq_meas[4:6] = 0.0
+    ctrl._sim_block_between_jaws = True
+    res = ctrl.process_part(red_part)
+    assert res["outcome"] == "RELEASE_CONFIRMED_AND_ARM_SETTLED", f"Unexpected cycle result: {res}"
+
+    print(
+        f"Self-test OK: color={det.color}, pose={det.pose_state}, "
+        f"area={det.pixel_area}px, xy_err={err_xy * 1000:.2f}mm, "
+        f"empty_guard=OK, full_cycle={res['outcome']}"
+    )
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="4-DOF Vision-Guided Sorting Cell Controller")
+    parser.add_argument("--config", default=None, help="Path to kinematics_config.json")
+    parser.add_argument("--self-test", action="store_true", help="Run offline self-test and exit")
+    parser.add_argument("--dry-run", action="store_true", help="Skip attach/detach signals")
+    parser.add_argument("--allow-metadata-fallback", action="store_true", help="Allow config metadata fallback")
+    parser.add_argument("--use-gz-cli", action="store_true", help="Use gz topic CLI instead of bridged Empty topics")
+    parser.add_argument("--record-audit", action="store_true", help="Write telemetry audit directory")
+    parser.add_argument("--audit-dir", default=None, help="Base directory for telemetry audits")
+    args, _unknown = parser.parse_known_args()
+
+    if args.self_test or not ROS2_AVAILABLE:
+        return run_self_test()
+
+    rclpy.init()
+    node = VisionSortingCell(
+        config_path=args.config,
+        allow_metadata_fallback=args.allow_metadata_fallback,
+        dry_run=args.dry_run,
+        use_gz_cli=args.use_gz_cli,
+        record_audit=args.record_audit,
+        audit_dir=args.audit_dir,
+        standalone_mode=False,
+    )
+    try:
+        node.run_all_parts()
     finally:
-        node._belt_run = False
-        time.sleep(0.05)
-        node.save_audit(status)
+        if node.recorder is not None:
+            node.recorder.close()
         node.destroy_node()
         rclpy.shutdown()
+    return 0
 
 
-if __name__ == '__main__':
-    main()
+if __name__ == "__main__":
+    sys.exit(main())
